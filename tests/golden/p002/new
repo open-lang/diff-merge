@@ -1,0 +1,39 @@
+//! The tty backend's translation from olang's `tty` events to the
+//! runtime's, and the choice of backend off a terminal.
+use lib.backend { tty_event, default_backend, color_depth }
+
+test "a tty key keeps olang's chord in Heddle's spelling" {
+    assert_eq(tty_event({ kind: "key", key: "d", ctrl: true, chord: "ctrl+d" }), { type: "key", key: "ctrl+d" })
+    assert_eq(tty_event({ kind: "key", key: "G", chord: "G" }), { type: "key", key: "G" })
+    assert_eq(tty_event({ kind: "key", key: "pgup", chord: "pgup" }), { type: "key", key: "pgup" })
+    assert_eq(tty_event({ kind: "key", key: "中", chord: "中" }), { type: "key", key: "中" })
+    assert_eq(tty_event({ kind: "key", key: "", chord: "" }), ())
+}
+
+test "paste, resize, focus, and signals carry over; the names are Heddle's" {
+    assert_eq(tty_event({ kind: "paste", text: "a\nb" }), { type: "paste", text: "a\nb" })
+    assert_eq(tty_event({ kind: "resize", cols: 120, rows: 40 }), { type: "resize", cols: 120, rows: 40 })
+    assert_eq(tty_event({ kind: "focus", on: false }), { type: "focus", focused: false })
+    assert_eq(tty_event({ kind: "signal", name: "cont" }), { type: "signal", name: "cont" })
+}
+
+test "the mouse: down and up are press and release; a bare move and a sideways wheel are dropped" {
+    assert_eq(tty_event({ kind: "mouse", action: "down", button: "left", x: 3, y: 4 }), { type: "mouse", action: "press", button: "left", x: 3, y: 4 })
+    assert_eq(tty_event({ kind: "mouse", action: "up", button: "left", x: 3, y: 4 }).action, "release")
+    assert_eq(tty_event({ kind: "mouse", action: "wheel", button: "down", x: 0, y: 0 }).button, "down")
+    assert_eq(tty_event({ kind: "mouse", action: "move", button: "none", x: 1, y: 1 }), ())
+    assert_eq(tty_event({ kind: "mouse", action: "wheel", button: "left", x: 1, y: 1 }), ())
+}
+
+test "off a terminal the default backend is the line backend" {
+    // the test runner's stdin is not a terminal
+    assert_eq(default_backend().name, "line")
+}
+
+test "the depth over ssh, where only TERM arrives: a terminal named for itself is truecolor" {
+    let environment_with_term = (term) => (name) => if name == "TERM" => term else => ""
+    assert_eq(color_depth(environment_with_term("xterm-ghostty"), true), "truecolor")
+    assert_eq(color_depth(environment_with_term("alacritty"), true), "truecolor")
+    assert_eq(color_depth(environment_with_term("xterm-256color"), true), "256")
+    assert_eq(color_depth(environment_with_term("xterm"), true), "16")
+}

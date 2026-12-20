@@ -1,0 +1,373 @@
+diff --git a/lib/backend.ol b/lib/backend.ol
+index de61fae..3964259 100644
+--- a/lib/backend.ol
++++ b/lib/backend.ol
+@@ -50,14 +50,46 @@
+ use lib.theme { background_of_osc11 }
+ use lib.keys { parse_chord }
+ 
++// What `detect_caps` asks the terminal: DEC 2026 (synchronized output),
++// OSC 11 (the background colour), the kitty keyboard protocol; and how
++// long it waits for each answer.
++let SYNC_OUTPUT_QUERY = "\u{1b}[?2026$p"
++let BACKGROUND_QUERY = "\u{1b}]11;?\u{1b}\\"
++let KITTY_KEYS_QUERY = "\u{1b}[?u"
++let QUERY_TIMEOUT_MS = 100
++
++// The background colours in `COLORFGBG` that mean a light terminal.
++let COLORFGBG_WHITE = 7
++let COLORFGBG_BRIGHT_WHITE = 15
++
++// The values of `TERM_PROGRAM` whose terminals take an OSC 52 copy.
++let OSC52_TERMINAL_PROGRAMS = ["iTerm.app", "WezTerm", "vscode"]
++
++// The flags Heddle reads from the command line, and the modes one names.
++let ACCESSIBLE_FLAG = "--heddle-a11y"
++let MODE_FLAG = "--heddle-mode"
++let HEDDLE_FLAG_PREFIX = "--heddle-"
++let MODES = ["fullscreen", "inline", "plain", "a11y", "auto"]
++
++// The size taken when `COLUMNS` and `LINES` say none.
++let DEFAULT_COLUMNS = 80
++let DEFAULT_ROWS = 24
++
++// The words a typed line may be that are a key and not pasted text.
++let LINE_KEY_NAMES = ["enter", "esc", "tab", "backspace", "delete", "up", "down", "left", "right", "home", "end", "pgup", "pgdown", "space", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12", "shift+tab"]
++
++// What a backend's `query` answers when it cannot ask, or heard nothing.
++let QUERY_UNSUPPORTED = "unsupported"
++let QUERY_TIMED_OUT = "timeout"
++
+ // ── capabilities ─────────────────────────────────────────────────────
+ 
+ fn environment_value_or_empty(env, name) = {
+-    let v = env(name)
+-    v ?? ""
++    let found = env(name)
++    found ?? ""
+ }
+ 
+-fn lowercase_text(s) = str.to_lower(s)
++fn lowercase_text(original) = str.to_lower(original)
+ 
+ // Terminals whose `TERM` names them and not their depth. Over ssh the
+ // name is all that arrives (`COLORTERM` and `TERM_PROGRAM` stay behind).
+@@ -67,15 +99,15 @@ let TRUECOLOR_TERMINAL_NAMES = ["kitty", "wezterm", "ghostty", "alacritty", "foo
+ /// `"16"`, or `"none"`. `NO_COLOR` wins; `CLICOLOR_FORCE` guarantees at
+ /// least 16 even off a terminal; `COLORTERM` and `TERM` say the rest.
+ share fn color_depth(env, is_tty) = {
+-    let no = environment_value_or_empty(env, "NO_COLOR")
+-    if no != "" => return "none"
++    let no_color = environment_value_or_empty(env, "NO_COLOR")
++    if no_color != "" => return "none"
+     let force = environment_value_or_empty(env, "CLICOLOR_FORCE")
+     let forced = force != "" && force != "0"
+     let term = lowercase_text(environment_value_or_empty(env, "TERM"))
+     if !is_tty && !forced => return "none"
+     if term == "dumb" && !forced => return "none"
+-    let ct = lowercase_text(environment_value_or_empty(env, "COLORTERM"))
+-    if ct == "truecolor" || ct == "24bit" => "truecolor"
++    let colorterm = lowercase_text(environment_value_or_empty(env, "COLORTERM"))
++    if colorterm == "truecolor" || colorterm == "24bit" => "truecolor"
+     else if str.contains(term, "direct") || any(TRUECOLOR_TERMINAL_NAMES, (name) => str.contains(term, name)) => "truecolor"
+     else if str.contains(term, "256") => "256"
+     else if environment_value_or_empty(env, "WT_SESSION") != "" => "truecolor"
+@@ -90,14 +122,14 @@ share fn color_depth(env, is_tty) = {
+ share fn unicode_ok(env) = {
+     if environment_value_or_empty(env, "HEDDLE_ASCII") == "1" => return false
+     if lowercase_text(environment_value_or_empty(env, "TERM")) == "linux" => return false
+-    let loc = lowercase_text(environment_value_or_empty(env, "LC_ALL") + " " + environment_value_or_empty(env, "LC_CTYPE") + " " + environment_value_or_empty(env, "LANG"))
+-    if str.contains(loc, "utf-8") || str.contains(loc, "utf8") => return true
++    let locale = lowercase_text(environment_value_or_empty(env, "LC_ALL") + " " + environment_value_or_empty(env, "LC_CTYPE") + " " + environment_value_or_empty(env, "LANG"))
++    if str.contains(locale, "utf-8") || str.contains(locale, "utf8") => return true
+     environment_value_or_empty(env, "WT_SESSION") != "" || environment_value_or_empty(env, "TERM_PROGRAM") != "" || str.contains(lowercase_text(environment_value_or_empty(env, "TERM")), "kitty")
+ }
+ 
+-fn terminal_query_reply(query, seq, ms) = match attempt(() => query(seq, ms)) {
+-    Ok(r) => match r { Ok(text_) => text_, Err(e) => () },
+-    Err(e) => ()
++fn terminal_query_reply(query, sequence, timeout_ms) = match attempt(() => query(sequence, timeout_ms)) {
++    Ok(reply) => match reply { Ok(reply_text) => reply_text, Err(failure) => () },
++    Err(failure) => ()
+ }
+ 
+ /// The terminal's capabilities: `#{ depth, unicode, sync, bg, paste,
+@@ -108,21 +140,21 @@ fn terminal_query_reply(query, seq, ms) = match attempt(() => query(seq, ms)) {
+ share fn detect_caps(env, is_tty, query = ()) = {
+     let depth = color_depth(env, is_tty)
+     let can_ask = is_tty && query != ()
+-    let sync_reply = if can_ask => terminal_query_reply(query, "\u{1b}[?2026$p", 100) else => ()
++    let sync_reply = if can_ask => terminal_query_reply(query, SYNC_OUTPUT_QUERY, QUERY_TIMEOUT_MS) else => ()
+     let sync = sync_reply != () && (str.contains(sync_reply, "2026;1$y") || str.contains(sync_reply, "2026;2$y"))
+-    let bg_reply = if can_ask => terminal_query_reply(query, "\u{1b}]11;?\u{1b}\\", 100) else => ()
++    let bg_reply = if can_ask => terminal_query_reply(query, BACKGROUND_QUERY, QUERY_TIMEOUT_MS) else => ()
+     let fgbg = environment_value_or_empty(env, "COLORFGBG")
+     let bg_from_env = if fgbg == "" => () else => {
+         let parts = str.split(fgbg, ";")
+-        let last = unwrap_or(str.parse_int(parts[len(parts) - 1]), 0)
+-        if last == 7 || last == 15 => "light" else => "dark"
++        let background_colour = unwrap_or(str.parse_int(parts[len(parts) - 1]), 0)
++        if background_colour == COLORFGBG_WHITE || background_colour == COLORFGBG_BRIGHT_WHITE => "light" else => "dark"
+     }
+-    let bg0 = if bg_reply == () => () else => background_of_osc11(bg_reply)
+-    let bg = bg0 ?? (bg_from_env ?? "dark")
+-    let kitty_reply = if can_ask => terminal_query_reply(query, "\u{1b}[?u", 100) else => ()
++    let bg_from_terminal = if bg_reply == () => () else => background_of_osc11(bg_reply)
++    let bg = bg_from_terminal ?? (bg_from_env ?? "dark")
++    let kitty_reply = if can_ask => terminal_query_reply(query, KITTY_KEYS_QUERY, QUERY_TIMEOUT_MS) else => ()
+     let kitty = kitty_reply != () && str.contains(kitty_reply, "?") && str.ends_with(kitty_reply, "u")
+-    let prog = environment_value_or_empty(env, "TERM_PROGRAM")
+-    let osc52 = environment_value_or_empty(env, "HEDDLE_OSC52") == "1" || contains(["iTerm.app", "WezTerm", "vscode"], prog) || str.contains(lowercase_text(environment_value_or_empty(env, "TERM")), "kitty") || environment_value_or_empty(env, "WT_SESSION") != "" || str.contains(lowercase_text(environment_value_or_empty(env, "TERM")), "foot")
++    let terminal_program = environment_value_or_empty(env, "TERM_PROGRAM")
++    let osc52 = environment_value_or_empty(env, "HEDDLE_OSC52") == "1" || contains(OSC52_TERMINAL_PROGRAMS, terminal_program) || str.contains(lowercase_text(environment_value_or_empty(env, "TERM")), "kitty") || environment_value_or_empty(env, "WT_SESSION") != "" || str.contains(lowercase_text(environment_value_or_empty(env, "TERM")), "foot")
+     { depth: depth, unicode: unicode_ok(env), sync: sync, bg: bg, paste: is_tty, mouse: is_tty,
+        focus_events: is_tty, kitty: kitty, osc52: osc52 && environment_value_or_empty(env, "HEDDLE_OSC52") != "0" }
+ }
+@@ -130,9 +162,9 @@ share fn detect_caps(env, is_tty, query = ()) = {
+ // ── the mode ─────────────────────────────────────────────────────────
+ 
+ fn command_line_flag_value(args, name) = {
+-    for (i, a) in enumerate(args) {
+-        if a == name && i + 1 < len(args) => return args[i + 1]
+-        if starts_with(a, name + "=") => return str.substring(a, str.length(name) + 1, str.length(a))
++    for (i, argument) in enumerate(args) {
++        if argument == name && i + 1 < len(args) => return args[i + 1]
++        if starts_with(argument, name + "=") => return str.substring(argument, str.length(name) + 1, str.length(argument))
+     }
+     ()
+ }
+@@ -146,47 +178,47 @@ fn command_line_flag_value(args, name) = {
+ share fn choose_mode(program_mode, env, args, is_tty) = {
+     let term = lowercase_text(environment_value_or_empty(env, "TERM"))
+     // asked for, the accessible stream wins: it is lines, safe anywhere
+-    let a11y = contains(args, "--heddle-a11y") || environment_value_or_empty(env, "HEDDLE_A11Y") == "1"
++    let a11y = contains(args, ACCESSIBLE_FLAG) || environment_value_or_empty(env, "HEDDLE_A11Y") == "1"
+     if a11y => return "a11y"
+     if !is_tty || term == "dumb" => return "plain"
+-    let flag = command_line_flag_value(args, "--heddle-mode")
+-    let envm = environment_value_or_empty(env, "HEDDLE_MODE")
+-    let asked = flag ?? (if envm != "" => envm else => program_mode ?? "auto")
+-    if contains(["fullscreen", "inline", "plain", "a11y", "auto"], asked) => asked else => "auto"
++    let flag = command_line_flag_value(args, MODE_FLAG)
++    let mode_from_environment = environment_value_or_empty(env, "HEDDLE_MODE")
++    let asked = flag ?? (if mode_from_environment != "" => mode_from_environment else => program_mode ?? "auto")
++    if contains(MODES, asked) => asked else => "auto"
+ }
+ 
+ /// The program's own arguments: `args` without the `--heddle-…` flags.
+ share fn program_args(args) = {
+-    let mut out = []
++    let mut kept = []
+     let mut skip_next = false
+-    for a in args {
++    for argument in args {
+         if skip_next => { skip_next = false; continue }
+-        if a == "--heddle-mode" => { skip_next = true; continue }
+-        if starts_with(a, "--heddle-") => continue
+-        out = out + [a]
++        if argument == MODE_FLAG => { skip_next = true; continue }
++        if starts_with(argument, HEDDLE_FLAG_PREFIX) => continue
++        kept = kept + [argument]
+     }
+-    out
++    kept
+ }
+ 
+ // ── the line backend ─────────────────────────────────────────────────
+ 
+ fn terminal_size_from_environment(env) = {
+-    let c = unwrap_or(str.parse_int(environment_value_or_empty(env, "COLUMNS")), 80)
+-    let r = unwrap_or(str.parse_int(environment_value_or_empty(env, "LINES")), 24)
+-    (if c > 0 => c else => 80, if r > 0 => r else => 24)
++    let columns = unwrap_or(str.parse_int(environment_value_or_empty(env, "COLUMNS")), DEFAULT_COLUMNS)
++    let rows = unwrap_or(str.parse_int(environment_value_or_empty(env, "LINES")), DEFAULT_ROWS)
++    (if columns > 0 => columns else => DEFAULT_COLUMNS, if rows > 0 => rows else => DEFAULT_ROWS)
+ }
+ 
+-fn read_os_environment_variable(name) = match os.get_env(name) { Ok(v) => v, Err(e) => () }
++fn read_os_environment_variable(name) = match os.get_env(name) { Ok(found) => found, Err(failure) => () }
+ 
+ /// The event a typed line stands for, for line input: a key name or a
+ /// single character is that key, an empty line is `enter`, anything else
+ /// is pasted.
+ share fn line_event(line) = {
+     if line == "" => return { type: "key", key: "enter" }
+-    let t = str.trim(line)
+-    match parse_chord(t) {
+-        Ok(c) => if !str.contains(c, " ") && (len(str.graphemes(t)) == 1 || str.length(t) > 1) && (str.contains(c, "+") || len(str.graphemes(c)) == 1 || contains(["enter", "esc", "tab", "backspace", "delete", "up", "down", "left", "right", "home", "end", "pgup", "pgdown", "space", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12", "shift+tab"], c)) => { type: "key", key: c } else => { type: "paste", text: line },
+-        Err(e) => { type: "paste", text: line }
++    let trimmed = str.trim(line)
++    match parse_chord(trimmed) {
++        Ok(chord) => if !str.contains(chord, " ") && (len(str.graphemes(trimmed)) == 1 || str.length(trimmed) > 1) && (str.contains(chord, "+") || len(str.graphemes(chord)) == 1 || contains(LINE_KEY_NAMES, chord)) => { type: "key", key: chord } else => { type: "paste", text: line },
++        Err(failure) => { type: "paste", text: line }
+     }
+ }
+ 
+@@ -195,7 +227,7 @@ fn send_stdin_lines_to_inbox(inbox) = {
+     while going {
+         match os.read_line() {
+             Ok(line) => { chan.send(inbox, { src: "input", event: line_event(line) }) },
+-            Err(e) => {
++            Err(failure) => {
+                 let _ = chan.send(inbox, { src: "input", event: { type: "signal", name: "eof" } })
+                 going = false
+             }
+@@ -212,11 +244,11 @@ share fn line_backend(interactive = false) = {
+     name: "line",
+     is_tty: os.is_tty(),
+     size: () => terminal_size_from_environment(read_os_environment_variable),
+-    write: (s) => { print(s); os.flush() },
+-    enter: (o) => Ok(()),
++    write: (output) => { print(output); os.flush() },
++    enter: (options) => Ok(()),
+     leave: () => (),
+-    listen: (inbox) => if interactive => { let t = spawn send_stdin_lines_to_inbox(inbox); () } else => (),
+-    query: (s, ms) => Err("unsupported"),
++    listen: (inbox) => if interactive => { let reader_task = spawn send_stdin_lines_to_inbox(inbox); () } else => (),
++    query: (sequence, timeout_ms) => Err(QUERY_UNSUPPORTED),
+     now: () => time.monotonic_ms(),
+     env: read_os_environment_variable
+ }
+@@ -227,24 +259,24 @@ share fn line_backend(interactive = false) = {
+ /// for what Heddle has no use for (a mouse moving with no button down, a
+ /// sideways wheel). The key keeps the `chord` olang spells in Heddle's
+ /// own spelling, normalised through `parse_chord`.
+-share fn tty_event(ev) = {
+-    let kind = ev.kind
++share fn tty_event(event) = {
++    let kind = event.kind
+     if kind == "key" => {
+-        let c = ev.chord
+-        let key = match parse_chord(c ?? "") { Ok(k) => k, Err(e) => c }
++        let chord = event.chord
++        let key = match parse_chord(chord ?? "") { Ok(parsed) => parsed, Err(failure) => chord }
+         if key == () || key == "" => () else => { type: "key", key: key }
+     }
+-    else if kind == "paste" => { type: "paste", text: ev.text }
++    else if kind == "paste" => { type: "paste", text: event.text }
+     else if kind == "mouse" => {
+-        let action = ev.action
+-        let button = ev.button
++        let action = event.action
++        let button = event.button
+         let ours = if action == "down" => "press" else if action == "up" => "release" else if action == "drag" => "drag" else if action == "wheel" => "wheel" else => ()
+         if ours == () || (ours == "wheel" && button != "up" && button != "down") => ()
+-        else => { type: "mouse", action: ours, button: button, x: ev.x, y: ev.y }
++        else => { type: "mouse", action: ours, button: button, x: event.x, y: event.y }
+     }
+-    else if kind == "resize" => { type: "resize", cols: ev.cols, rows: ev.rows }
+-    else if kind == "focus" => { type: "focus", focused: ev.on == true }
+-    else if kind == "signal" => { type: "signal", name: ev.name }
++    else if kind == "resize" => { type: "resize", cols: event.cols, rows: event.rows }
++    else if kind == "focus" => { type: "focus", focused: event.on == true }
++    else if kind == "signal" => { type: "signal", name: event.name }
+     else => ()
+ }
+ 
+@@ -255,7 +287,7 @@ fn relay_terminal_events_to_inbox(events, inbox) = {
+     let mut going = true
+     while going {
+         match chan.recv(events) {
+-            Ok(ev) => { let e = tty_event(ev); if e != () => { let _ = chan.send(inbox, { src: "input", event: e }) } else => () },
++            Ok(terminal_event) => { let event = tty_event(terminal_event); if event != () => { let _ = chan.send(inbox, { src: "input", event: event }) } else => () },
+             Err(why) => { going = false }
+         }
+     }
+@@ -264,7 +296,7 @@ fn relay_terminal_events_to_inbox(events, inbox) = {
+ 
+ fn start_terminal_event_relay(handle, inbox) = {
+     let events = tty.events(handle)
+-    let t = spawn relay_terminal_events_to_inbox(events, inbox)
++    let relay_task = spawn relay_terminal_events_to_inbox(events, inbox)
+     ()
+ }
+ 
+@@ -276,42 +308,42 @@ fn start_terminal_event_relay(handle, inbox) = {
+ /// suspend) starts a fresh relay into the same inbox. Off a terminal,
+ /// `enter` refuses and `run` falls back to the line backend.
+ share fn tty_backend() = {
+-    let st = cell({ handle: (), inbox: () })
++    let state = cell({ handle: (), inbox: () })
+     {
+         name: "tty",
+         is_tty: tty.is_tty(),
+-        size: () => match tty.size() { Ok(p) => p, Err(e) => terminal_size_from_environment(read_os_environment_variable) },
+-        write: (s) => {
+-            let h = cell.get(st).handle
+-            if h == () => { print(s); os.flush() } else => { let _ = tty.write(h, s); () }
++        size: () => match tty.size() { Ok(terminal_size) => terminal_size, Err(failure) => terminal_size_from_environment(read_os_environment_variable) },
++        write: (output) => {
++            let handle = cell.get(state).handle
++            if handle == () => { print(output); os.flush() } else => { let _ = tty.write(handle, output); () }
+         },
+-        enter: (o) => {
+-            let now = cell.get(st)
+-            if now.handle != () => Ok(())
+-            else => match tty.enter({ raw: o.raw == true, alt_screen: o.alt_screen == true, mouse: o.mouse == true,
+-                    paste: o.paste == true, focus: o.focus_events == true, kitty_keys: o.kitty == true,
+-                    hide_cursor: o.alt_screen == true }) {
+-                Ok(h) => {
+-                    cell.set(st, map_set(now, "handle", h))
+-                    if now.inbox != () => { start_terminal_event_relay(h, now.inbox) } else => ()
++        enter: (options) => {
++            let current = cell.get(state)
++            if current.handle != () => Ok(())
++            else => match tty.enter({ raw: options.raw == true, alt_screen: options.alt_screen == true, mouse: options.mouse == true,
++                    paste: options.paste == true, focus: options.focus_events == true, kitty_keys: options.kitty == true,
++                    hide_cursor: options.alt_screen == true }) {
++                Ok(handle) => {
++                    cell.set(state, map_set(current, "handle", handle))
++                    if current.inbox != () => { start_terminal_event_relay(handle, current.inbox) } else => ()
+                     Ok(())
+                 },
+-                Err(e) => Err(if typeof(e) == "String" => e else => show(e))
++                Err(failure) => Err(if typeof(failure) == "String" => failure else => show(failure))
+             }
+         },
+         leave: () => {
+-            let now = cell.get(st)
+-            let h = now.handle
+-            if h == () => () else => { tty.leave(h); cell.set(st, map_set(now, "handle", ())) }
++            let current = cell.get(state)
++            let handle = current.handle
++            if handle == () => () else => { tty.leave(handle); cell.set(state, map_set(current, "handle", ())) }
+         },
+         listen: (inbox) => {
+-            let now = cell.get(st)
+-            cell.set(st, map_set(now, "inbox", inbox))
+-            if now.handle != () => { start_terminal_event_relay(now.handle, inbox) } else => ()
++            let current = cell.get(state)
++            cell.set(state, map_set(current, "inbox", inbox))
++            if current.handle != () => { start_terminal_event_relay(current.handle, inbox) } else => ()
+         },
+-        query: (s, ms) => {
+-            let h = cell.get(st).handle
+-            if h == () => Err("unsupported") else => match tty.query(h, s, { timeout_ms: ms }) { Ok(r) => Ok(r), Err(e) => Err("timeout") }
++        query: (sequence, timeout_ms) => {
++            let handle = cell.get(state).handle
++            if handle == () => Err(QUERY_UNSUPPORTED) else => match tty.query(handle, sequence, { timeout_ms: timeout_ms }) { Ok(reply) => Ok(reply), Err(failure) => Err(QUERY_TIMED_OUT) }
+         },
+         now: () => time.monotonic_ms(),
+         env: read_os_environment_variable
+@@ -337,15 +369,15 @@ share fn headless_backend(cols, rows, events = [], env = #{}, replies = #{}) = {
+         is_tty: true,
+         log: log,
+         size: () => (cols, rows),
+-        write: (s) => { cell.update(log, (l) => map_set(l, "writes", l.writes + [s])); () },
+-        enter: (o) => { cell.update(log, (l) => #{ ...l, "entered": l.entered + 1, "opts": o }); Ok(()) },
+-        leave: () => { cell.update(log, (l) => map_set(l, "left", l.left + 1)); () },
+-        listen: (inbox) => { for e in events { chan.send(inbox, { src: "input", event: e }) }; () },
+-        query: (s, ms) => { let r = map_get(replies, s); if r == () => Err("timeout") else => Ok(r) },
++        write: (output) => { cell.update(log, (seen) => map_set(seen, "writes", seen.writes + [output])); () },
++        enter: (options) => { cell.update(log, (seen) => #{ ...seen, "entered": seen.entered + 1, "opts": options }); Ok(()) },
++        leave: () => { cell.update(log, (seen) => map_set(seen, "left", seen.left + 1)); () },
++        listen: (inbox) => { for event in events { chan.send(inbox, { src: "input", event: event }) }; () },
++        query: (sequence, timeout_ms) => { let reply = map_get(replies, sequence); if reply == () => Err(QUERY_TIMED_OUT) else => Ok(reply) },
+         now: () => time.monotonic_ms(),
+         env: (name) => map_get(env, name)
+     }
+ }
+ 
+ /// What a headless backend saw: `#{ writes, entered, left, opts }`.
+-share fn headless_log(b) = cell.get(b.log)
++share fn headless_log(backend) = cell.get(backend.log)

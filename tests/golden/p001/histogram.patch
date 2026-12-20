@@ -1,0 +1,164 @@
+diff --git a/lib/backend.ol b/lib/backend.ol
+index 3964259..14d7994 100644
+--- a/lib/backend.ol
++++ b/lib/backend.ol
+@@ -56,12 +56,19 @@ use lib.keys { parse_chord }
+ let SYNC_OUTPUT_QUERY = "\u{1b}[?2026$p"
+ let BACKGROUND_QUERY = "\u{1b}]11;?\u{1b}\\"
+ let KITTY_KEYS_QUERY = "\u{1b}[?u"
++// Primary device attributes: every terminal answers it, and answers it
++// after the queries before it, so its reply says the others are in.
++let DEVICE_ATTRIBUTES_QUERY = "\u{1b}[c"
+ let QUERY_TIMEOUT_MS = 100
+ 
+ // The background colours in `COLORFGBG` that mean a light terminal.
+ let COLORFGBG_WHITE = 7
+ let COLORFGBG_BRIGHT_WHITE = 15
+ 
++// The side buttons as olang's tty names them (xterm's 8 and 9) and as
++// Heddle does: a press of either is the chord of its name.
++let MOUSE_SIDE_BUTTONS = { b8: "back", b9: "forward" }
++
+ // The values of `TERM_PROGRAM` whose terminals take an OSC 52 copy.
+ let OSC52_TERMINAL_PROGRAMS = ["iTerm.app", "WezTerm", "vscode"]
+ 
+@@ -132,17 +139,59 @@ fn terminal_query_reply(query, sequence, timeout_ms) = match attempt(() => query
+     Err(failure) => ()
+ }
+ 
++// The start of a device attributes reply (`ESC [ ? 6 2 ; … c`).
++let DEVICE_ATTRIBUTES_REPLY_START = "\u{1b}[?"
++
++// Whether `replies` holds the device attributes reply: `ESC [ ?`, digits
++// and `;`, then `c` (a kitty keyboard reply ends in `u`, a mode report
++// in `$y`).
++fn has_device_attributes_reply(replies) = {
++    let mut rest = replies
++    let mut at = str.index_of(rest, DEVICE_ATTRIBUTES_REPLY_START)
++    while at != () {
++        let after = str.substring(rest, at + str.length(DEVICE_ATTRIBUTES_REPLY_START), str.length(rest))
++        let mut index = 0
++        let chars = str.chars(after)
++        while index < len(chars) && (str.index_of("0123456789;", chars[index]) != ()) { index = index + 1 }
++        if index < len(chars) && chars[index] == "c" => return true
++        rest = after
++        at = str.index_of(rest, DEVICE_ATTRIBUTES_REPLY_START)
++    }
++    false
++}
++
++// The terminal's replies to every capability query, asked at once: the
++// queries and the device attributes behind them are written together,
++// and replies are read until the device attributes' comes or
++// QUERY_TIMEOUT_MS passes. A terminal that answers nothing costs one
++// wait, not one a query; one that answers costs no wait at all.
++fn capability_query_replies(query) = {
++    let asked = SYNC_OUTPUT_QUERY + BACKGROUND_QUERY + KITTY_KEYS_QUERY + DEVICE_ATTRIBUTES_QUERY
++    let started = time.monotonic_ms()
++    let mut replies = terminal_query_reply(query, asked, QUERY_TIMEOUT_MS) ?? ""
++    while replies != "" && !has_device_attributes_reply(replies) {
++        let left = QUERY_TIMEOUT_MS - (time.monotonic_ms() - started)
++        if left <= 0 => break
++        let more = terminal_query_reply(query, "", left)
++        if more == () => break
++        replies = replies + more
++    }
++    replies
++}
++
+ /// The terminal's capabilities: `#{ depth, unicode, sync, bg, paste,
+-/// mouse, focus_events, kitty, osc52 }`. `env` reads the environment and
++/// mouse, focus_events, kitty, osc52, reduced_motion }` (the last from
++/// `HEDDLE_REDUCED_MOTION=1`). `env` reads the environment and
+ /// `query(seq, ms)` asks the terminal (or is `()` off a terminal): DEC
+-/// 2026 for synchronized output, OSC 11 for the background (100 ms, then
+-/// `COLORFGBG`, then `"dark"`), the kitty keyboard protocol's `CSI ? u`.
++/// 2026 for synchronized output, OSC 11 for the background (then
++/// `COLORFGBG`, then `"dark"`), the kitty keyboard protocol's `CSI ? u`,
++/// all at once behind a device attributes query, waiting at most 100 ms.
+ share fn detect_caps(env, is_tty, query = ()) = {
+     let depth = color_depth(env, is_tty)
+     let can_ask = is_tty && query != ()
+-    let sync_reply = if can_ask => terminal_query_reply(query, SYNC_OUTPUT_QUERY, QUERY_TIMEOUT_MS) else => ()
+-    let sync = sync_reply != () && (str.contains(sync_reply, "2026;1$y") || str.contains(sync_reply, "2026;2$y"))
+-    let bg_reply = if can_ask => terminal_query_reply(query, BACKGROUND_QUERY, QUERY_TIMEOUT_MS) else => ()
++    let replies = if can_ask => capability_query_replies(query) else => ""
++    let sync = str.contains(replies, "2026;1$y") || str.contains(replies, "2026;2$y")
++    let bg_reply = if str.contains(replies, "]11;") => replies else => ()
+     let fgbg = environment_value_or_empty(env, "COLORFGBG")
+     let bg_from_env = if fgbg == "" => () else => {
+         let parts = str.split(fgbg, ";")
+@@ -151,12 +200,33 @@ share fn detect_caps(env, is_tty, query = ()) = {
+     }
+     let bg_from_terminal = if bg_reply == () => () else => background_of_osc11(bg_reply)
+     let bg = bg_from_terminal ?? (bg_from_env ?? "dark")
+-    let kitty_reply = if can_ask => terminal_query_reply(query, KITTY_KEYS_QUERY, QUERY_TIMEOUT_MS) else => ()
+-    let kitty = kitty_reply != () && str.contains(kitty_reply, "?") && str.ends_with(kitty_reply, "u")
++    let kitty = has_kitty_keyboard_reply(replies)
+     let terminal_program = environment_value_or_empty(env, "TERM_PROGRAM")
+     let osc52 = environment_value_or_empty(env, "HEDDLE_OSC52") == "1" || contains(OSC52_TERMINAL_PROGRAMS, terminal_program) || str.contains(lowercase_text(environment_value_or_empty(env, "TERM")), "kitty") || environment_value_or_empty(env, "WT_SESSION") != "" || str.contains(lowercase_text(environment_value_or_empty(env, "TERM")), "foot")
+     { depth: depth, unicode: unicode_ok(env), sync: sync, bg: bg, paste: is_tty, mouse: is_tty,
+-       focus_events: is_tty, kitty: kitty, osc52: osc52 && environment_value_or_empty(env, "HEDDLE_OSC52") != "0" }
++       focus_events: is_tty, kitty: kitty, osc52: osc52 && environment_value_or_empty(env, "HEDDLE_OSC52") != "0",
++       reduced_motion: is_reduced_motion_asked(env) }
++}
++
++// Whether the person asked for less motion: `HEDDLE_REDUCED_MOTION=1`
++// (no terminal says so itself).
++fn is_reduced_motion_asked(env) = contains(["1", "true", "yes"], lowercase_text(environment_value_or_empty(env, "HEDDLE_REDUCED_MOTION")))
++
++// Whether `replies` holds the kitty keyboard protocol's reply,
++// `ESC [ ? flags u`.
++fn has_kitty_keyboard_reply(replies) = {
++    let mut rest = replies
++    let mut at = str.index_of(rest, DEVICE_ATTRIBUTES_REPLY_START)
++    while at != () {
++        let after = str.substring(rest, at + str.length(DEVICE_ATTRIBUTES_REPLY_START), str.length(rest))
++        let chars = str.chars(after)
++        let mut index = 0
++        while index < len(chars) && str.index_of("0123456789", chars[index]) != () { index = index + 1 }
++        if index < len(chars) && chars[index] == "u" => return true
++        rest = after
++        at = str.index_of(rest, DEVICE_ATTRIBUTES_REPLY_START)
++    }
++    false
+ }
+ 
+ // ── the mode ─────────────────────────────────────────────────────────
+@@ -269,7 +339,7 @@ share fn tty_event(event) = {
+     else if kind == "paste" => { type: "paste", text: event.text }
+     else if kind == "mouse" => {
+         let action = event.action
+-        let button = event.button
++        let button = map_get_or(MOUSE_SIDE_BUTTONS, event.button, event.button)
+         let ours = if action == "down" => "press" else if action == "up" => "release" else if action == "drag" => "drag" else if action == "wheel" => "wheel" else => ()
+         if ours == () || (ours == "wheel" && button != "up" && button != "down") => ()
+         else => { type: "mouse", action: ours, button: button, x: event.x, y: event.y }
+@@ -356,6 +426,18 @@ share fn default_backend() = if tty.is_tty() => tty_backend() else => line_backe
+ 
+ // ── the headless backend ─────────────────────────────────────────────
+ 
++// A headless terminal's answer to `sequence`: the scripted replies of
++// the queries it holds, in the order it asks them (capability queries
++// are asked together), or a time-out when it holds none.
++fn headless_query_reply(replies, sequence) = {
++    let exact = map_get(replies, sequence)
++    if exact != () => return Ok(exact)
++    if sequence == "" => return Err(QUERY_TIMED_OUT)
++    let held = filter(map_keys(replies), (asked) => asked != "" && str.contains(sequence, asked))
++    let ordered = col.sort_by(held, (asked) => str.index_of(sequence, asked))
++    if len(ordered) == 0 => Err(QUERY_TIMED_OUT) else => Ok(join(map(ordered, (asked) => map_get(replies, asked)), ""))
++}
++
+ /// A headless backend for running the real loop in a test: a terminal of
+ /// `cols × rows` in memory that delivers the scripted `events` when
+ /// listened to, records every write, every `enter`, and every `leave`
+@@ -373,7 +455,7 @@ share fn headless_backend(cols, rows, events = [], env = #{}, replies = #{}) = {
+         enter: (options) => { cell.update(log, (seen) => #{ ...seen, "entered": seen.entered + 1, "opts": options }); Ok(()) },
+         leave: () => { cell.update(log, (seen) => map_set(seen, "left", seen.left + 1)); () },
+         listen: (inbox) => { for event in events { chan.send(inbox, { src: "input", event: event }) }; () },
+-        query: (sequence, timeout_ms) => { let reply = map_get(replies, sequence); if reply == () => Err(QUERY_TIMED_OUT) else => Ok(reply) },
++        query: (sequence, timeout_ms) => headless_query_reply(replies, sequence),
+         now: () => time.monotonic_ms(),
+         env: (name) => map_get(env, name)
+     }

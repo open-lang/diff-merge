@@ -1,0 +1,85 @@
+diff --git a/lib/fuzz.ol b/lib/fuzz.ol
+index e886035..d2efbb1 100644
+--- a/lib/fuzz.ol
++++ b/lib/fuzz.ol
+@@ -260,8 +260,7 @@ fn fz_run(program, opts, actions) = {
+         // selection moves
+         let d = a.do
+         if d == "wheel" || d == "drag" => { away = fz_places(s) }
+-        let excused = fz_excused(s, away)
+-        let ps0 = filter(invariants(s), (p) => !(excused && p.kind == "caret") && !(p.kind == "focus" && fz_focus_away(s, away)))
++        let ps0 = filter(invariants(s), (p) => !fz_let_go(s, away, p))
+         // a frame judged mid-animation (a panel sliding in with the focus
+         // in it) is judged again once the animation has run: the clock
+         // advanced, as a step of the session
+@@ -269,7 +268,7 @@ fn fz_run(program, opts, actions) = {
+             let wait = { do: "advance", ms: 600 }
+             s = advance(s, 600)
+             done = done + [wait]
+-            filter(invariants(s), (p) => !(fz_excused(s, away) && p.kind == "caret") && !(p.kind == "focus" && fz_focus_away(s, away)))
++            filter(invariants(s), (p) => !fz_let_go(s, away, p))
+         }
+         if len(ps) > 0 => return { done: done, failure: { at: i + 1, kind: ps[0].kind, message: ps[0].detail } }
+         if took > to_float(budget) => return { done: done, failure: { at: i + 1, kind: "slow", message: "the step " + fz_code(pair_last(done)) + " took " + to_string(to_int(took)) + " ms (budget " + to_string(budget) + ")" } }
+@@ -279,35 +278,42 @@ fn fz_run(program, opts, actions) = {
+ 
+ fn pair_last(xs) = xs[len(xs) - 1]
+ 
+-// Every field's selection on the first window: `#{ key: selection }`,
+-// and what had the focus (`" focus"`).
++// Every window's fields' selections, `#{ window: #{ key: selection } }`,
++// each with what had the focus there (`" focus"`).
+ fn fz_places(s) = {
+     let rt = s.rt
+-    let keys = rt_window_keys(rt)
+-    let w = gui_window(s)
+-    if len(keys) == 0 || w == () => return #{}
+-    let f = rt_window_frame(rt, keys[0])
+-    if f == () => return #{}
+-    let fields = fold(filter(f.nodes, (p) => p.op.edit != ()), #{}, (acc, p) => map_set(acc, p.gkey, gui.read(w, "selection", p.gkey)))
+-    map_set(fields, " focus", gui.read(w, "focus"))
++    fold(rt_window_keys(rt), #{}, (acc, wk) => {
++        let w = gui_window(s, wk)
++        let f = rt_window_frame(rt, wk)
++        if w == () || f == () => return acc
++        let fields = fold(filter(f.nodes, (p) => p.op.edit != ()), #{}, (a, p) => map_set(a, p.gkey, gui.read(w, "selection", p.gkey)))
++        map_set(acc, wk, map_set(fields, " focus", gui.read(w, "focus")))
++    })
+ }
+ 
+-// The focus left where it was when the view last moved (a wheel, a
+-// drag): scrolled out of sight by the person, as a person may.
+-fn fz_focus_away(s, away) = {
+-    let w = gui_window(s)
++// The focus of window `wk` left where it was when the view last moved (a
++// wheel, a drag): scrolled out of sight by the person, as a person may
++// (in a window since gone behind another too: a tab opened over it).
++fn fz_focus_away(s, away, wk) = {
++    let w = gui_window(s, wk)
++    let was = map_get(away, wk) ?? #{}
+     let f = if w == () => () else => gui.read(w, "focus")
+-    f != () && map_has_key(away, " focus") && map_get(away, " focus") == f
++    f != () && map_has_key(was, " focus") && map_get(was, " focus") == f
+ }
+ 
+-// The focused field's caret scrolled away by the person: its selection as
+-// it was when the view last moved.
+-fn fz_excused(s, away) = {
+-    let w = gui_window(s)
++// The focused field's caret in window `wk` scrolled away by the person:
++// its selection as it was when the view last moved.
++fn fz_excused(s, away, wk) = {
++    let w = gui_window(s, wk)
++    let was = map_get(away, wk) ?? #{}
+     let f = if w == () => () else => gui.read(w, "focus")
+-    f != () && map_has_key(away, f) && map_get(away, f) == gui.read(w, "selection", f)
++    f != () && map_has_key(was, f) && map_get(was, f) == gui.read(w, "selection", f)
+ }
+ 
++// A problem that is the person's own scrolling: a caret or a focus out
++// of sight in its window since the view there last moved.
++fn fz_let_go(s, away, p) = p.kind == "caret" && fz_excused(s, away, p.window) || p.kind == "focus" && fz_focus_away(s, away, p.window)
++
+ // An animation running: an interval at a frame's rate (≤ 33 ms) subscribed.
+ fn fz_moving(s) = len(filter(map_values(s.rt.subs ?? #{}), (x) => {
+     let sub = x.sub

@@ -1,0 +1,12 @@
+diff --git a/lib/components/log.ol b/lib/components/log.ol
+index 46a26a9..0de70e3 100644
+--- a/lib/components/log.ol
++++ b/lib/components/log.ol
+@@ -63,7 +63,6 @@ share fn log_push(state, lines, cap = DEFAULT_LOG_CAP) = {
+         count = count + 1
+     }
+     // drop whole chunks from the front while what remains still holds `cap`
+-    let mut dropped = 0
+     while len(chunks) > 1 && count - len(chunks[0]) >= cap {
+         count = count - len(chunks[0])
+         chunks = skip(chunks, 1)

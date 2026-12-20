@@ -1,0 +1,62 @@
+diff --git a/lib/flame.ol b/lib/flame.ol
+index 0db4e36..8755f94 100644
+--- a/lib/flame.ol
++++ b/lib/flame.ol
+@@ -86,12 +86,13 @@ share fn flame_tree(doc, inverted = false, base = ()) = {
+         let stack_tiers = if inverted => reverse(recorded_tiers) else => recorded_tiers
+         total = total + stack_samples
+         samples = col.set(samples, 0, samples[0] + stack_samples)
+-        let mut path_key = ""
+         let mut parent_index = 0
+         let stack_depth = len(stack_frames)
+         for level in range(0, stack_depth) {
+             let frame_id = stack_frames[level]
+-            path_key = path_key + PATH_SEPARATOR + identities[frame_id]
++            // a frame of the tree is its parent's and its own identity: the key is as long as one name, not the whole
++            // path (built up a level at a time, each key copied the path above it: a stack's keys cost its depth squared)
++            let path_key = to_string(parent_index) + PATH_SEPARATOR + identities[frame_id]
+             let known = map_get(frame_by_path, path_key)
+             let frame_index = if known != () => known else => {
+                 let fresh = len(names)
+@@ -128,9 +129,7 @@ share fn flame_tree(doc, inverted = false, base = ()) = {
+         let parent_of_frame = parent[i]
+         kids = col.set(kids, parent_of_frame, kids[parent_of_frame] + [i])
+     }
+-    let samples_by_frame = samples
+-    let kids_heaviest_first = map(kids, (frame_kids) =>
+-        if len(frame_kids) < 2 => frame_kids else => reverse(col.sort_by(frame_kids, (kid) => samples_by_frame[kid])))
++    let kids_heaviest_first = map(kids, (frame_kids) => if len(frame_kids) < 2 => frame_kids else => frames_heaviest_first(frame_kids, samples))
+     // the baseline's samples at the same paths
+     let (base_samples, base_total) = if base == () => (map(range(0, count), (i) => 0), 0)
+         else => baseline_samples_by_frame(base, inverted, frame_by_path, count)
+@@ -138,6 +137,14 @@ share fn flame_tree(doc, inverted = false, base = ()) = {
+        kids: kids_heaviest_first, total: total, base: base_samples, base_total: base_total, inverted: inverted, index: frame_by_path }
+ }
+ 
++// `frames` (indices, in increasing order) heaviest first by `samples`, a
++// tie the later first. A sort of `(samples, frame)` pairs, not
++// `col.sort_by` with a key: a key handed to `sort_by` is called through
++// olang's bridge, and one made again for each frame's children, holding
++// the list of samples, ran on the tree-walker (a 7,671-frame profile:
++// 512 ms a tree).
++fn frames_heaviest_first(frames, samples) = map(reverse(sort(map(frames, (frame) => (samples[frame], frame)))), (weighed) => weighed[1])
++
+ fn dominant_tier(tree_walker, bytecode, native, builtin) =
+     if tree_walker + bytecode + native + builtin == 0 => TIER_TREE_WALKER
+     else if native >= bytecode && native >= tree_walker && native >= builtin => TIER_NATIVE
+@@ -156,11 +163,12 @@ fn baseline_samples_by_frame(base, inverted, frame_by_path, count) = {
+         let stack_frames = if inverted => reverse(recorded_frames) else => recorded_frames
+         total = total + stack_samples
+         samples = col.set(samples, 0, samples[0] + stack_samples)
+-        let mut path_key = ""
++        // down the tree from its root while the baseline's path is one of the tree's
++        let mut at = 0
+         for frame_id in stack_frames {
+-            path_key = path_key + PATH_SEPARATOR + identities[frame_id]
+-            let frame_index = map_get(frame_by_path, path_key)
++            let frame_index = if at == () => () else => map_get(frame_by_path, to_string(at) + PATH_SEPARATOR + identities[frame_id])
+             if frame_index != () => { samples = col.set(samples, frame_index, samples[frame_index] + stack_samples) }
++            at = frame_index
+         }
+     }
+     (samples, total)

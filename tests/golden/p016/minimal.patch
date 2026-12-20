@@ -1,0 +1,67 @@
+diff --git a/examples/code/app.ol b/examples/code/app.ol
+index de257f3..cc386a3 100644
+--- a/examples/code/app.ol
++++ b/examples/code/app.ol
+@@ -18,22 +18,22 @@ use lib.panels { panels_state, panel_toggle, panel_close_front, panels_view, pan
+ share let SAMPLE = "// a sample\nfn add(a, b) = {\n    let s = a + b\n    s\n}\nprintln(str.upper(\"done\"))"
+ 
+ fn cmds() = [
+-    command("palette", "Command Palette", "pal.open", #{ "keys": ["mod+k"], "menu": "View" }),
+-    command("comment", "Toggle Comment", "ed.comment", #{ "keys": ["mod+/"], "menu": "Edit" }),
+-    command("top", "Go to Top", "ed.goto:0", #{ "keys": ["mod+shift+up"], "menu": "Go" }),
+-    command("nav", "Navigator", "panel.toggle:nav", #{ "keys": ["mod+1"], "menu": "View" }),
+-    command("out", "Output", "panel.toggle:out", #{ "keys": ["mod+j"], "menu": "View" }),
+-    command("dock", "Dock the Navigator", "panel.dock:nav", #{ "menu": "View" }),
+-    command("close_panel", "Close Panel", "panel.escape", #{ "keys": ["escape"], "hidden": true, "when": (m) => palette_mode(m.pal) == () }),
+-    command("echo", "Send to the Echo", "echo.send", #{ "menu": "Go" })
++    command("palette", "Command Palette", "pal.open", { keys: ["mod+k"], menu: "View" }),
++    command("comment", "Toggle Comment", "ed.comment", { keys: ["mod+/"], menu: "Edit" }),
++    command("top", "Go to Top", "ed.goto:0", { keys: ["mod+shift+up"], menu: "Go" }),
++    command("nav", "Navigator", "panel.toggle:nav", { keys: ["mod+1"], menu: "View" }),
++    command("out", "Output", "panel.toggle:out", { keys: ["mod+j"], menu: "View" }),
++    command("dock", "Dock the Navigator", "panel.dock:nav", { menu: "View" }),
++    command("close_panel", "Close Panel", "panel.escape", { keys: ["escape"], hidden: true, when: (m) => palette_mode(m.pal) == () }),
++    command("echo", "Send to the Echo", "echo.send", { menu: "Go" })
+ ] + palette_key_commands("pal", (m) => palette_mode(m.pal) != ())
+ 
+ // The lines in view (and a page past), styled by the lexer if not yet.
+ fn lexed(st) = code_lex_lines(st, editor_top(st), editor_top(st) + 80)
+ 
+-share fn init(args) = (#{ "ed": lexed(editor_state(if len(args) > 0 => args[0] else => SAMPLE, code_mode("olang"))),
+-                          "pal": (), "panels": panels_state(#{ "nav": #{ "side": "left", "size": 220 }, "out": #{ "side": "bottom", "size": 140 } }),
+-                          "echoed": [], "echo": len(args) > 1 && args[1] == "echo", "lenses": [], "lens_hit": (), "hovered": () }, [])
++share fn init(args) = ({ ed: lexed(editor_state(if len(args) > 0 => args[0] else => SAMPLE, code_mode("olang"))),
++                          pal: (), panels: panels_state({ nav: { side: "left", size: 220 }, out: { side: "bottom", size: 140 } }),
++                          echoed: [], echo: len(args) > 1 && args[1] == "echo", lenses: [], lens_hit: (), hovered: () }, [])
+ 
+ fn with_ed(m, st) = map_set(m, "ed", st)
+ 
+@@ -71,19 +71,19 @@ share fn update(m, x) = match x.tag {
+ }
+ 
+ share fn subscriptions(m) = (if panels_moving(m.panels) => [every(16, "panels.tick")] else => []) +
+-    (if m.echo == true => [stream("echo", ["cat"], #{ "stdin": "open" })] else => [])
++    (if m.echo == true => [stream("echo", ["cat"], { stdin: "open" })] else => [])
+ 
+ share fn view(m) = {
+     let st = m.ed
+-    let ed = code_editor("ed", st, "ed", #{ "height": "fill", "name": "Code", "marks": [(1, "●", "danger")], "decorations": code_brackets(st),
+-                                            "lenses": m.lenses, "on_hover": "ed", "changes": m.changes })
+-    window("main", #{ "title": "Code", "size": (760, 480), "min": (420, 300) }, column(#{ "width": "fill", "height": "fill" }, [
+-        panels_view("shell", m.panels, ed, #{
+-            "nav": column(#{ "pad": 12, "gap": 6 }, [text("nav:t", "Files", #{ "weight": 600, "size": 12, "color": "muted" }), text("nav:f", "main.ol", #{ "size": 13 })]),
+-            "out": column(#{ "pad": 12 }, [text("out:t", join(m.echoed, " "), #{ "size": 12, "font": "mono" })]) }),
++    let ed = code_editor("ed", st, "ed", { height: "fill", name: "Code", marks: [(1, "●", "danger")], decorations: code_brackets(st),
++                                            lenses: m.lenses, on_hover: "ed", changes: m.changes })
++    window("main", { title: "Code", size: (760, 480), min: (420, 300) }, column({ width: "fill", height: "fill" }, [
++        panels_view("shell", m.panels, ed, {
++            nav: column({ pad: 12, gap: 6 }, [text("nav:t", "Files", { weight: 600, size: 12, color: "muted" }), text("nav:f", "main.ol", { size: 13 })]),
++            out: column({ pad: 12 }, [text("out:t", join(m.echoed, " "), { size: 12, font: "mono" })]) }),
+         palette_view("pal", m.pal, palette_commands(cmds(), m), "pal")
+     ]))
+ }
+ 
+-share let PROGRAM = #{ "name": "Code", "module": "examples.code.app", "init": init, "update": update, "view": view, "subscriptions": subscriptions,
+-                       "commands": cmds(), "handles": ["ed", "ed.comment", "ed.goto", "ed.tokens", "pal.open", "panel.toggle", "panel.dock", "panel.escape", "panels.tick", "echo.send", "echo"] + palette_tags("pal") }
++share let PROGRAM = { name: "Code", module: "examples.code.app", init: init, update: update, view: view, subscriptions: subscriptions,
++                       commands: cmds(), handles: ["ed", "ed.comment", "ed.goto", "ed.tokens", "pal.open", "panel.toggle", "panel.dock", "panel.escape", "panels.tick", "echo.send", "echo"] + palette_tags("pal") }

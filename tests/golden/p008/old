@@ -1,0 +1,116 @@
+//! sweep — every state at every size, against the invariants.
+//!
+//! `sweep(program, states, opts)` renders each state — a model, or a
+//! driver's state from `drive` (its focus and scroll kept) — at a grid of
+//! terminal sizes from 20×6 up to 240×70, plus the program's declared
+//! minimum, and checks lib/invariants.ol at each: nothing clipped without
+//! a rule, the focused node visible, no layer sharing cells, no wide
+//! character split, every focused input showing its cursor, text with
+//! contrast against its background on a light and on a dark terminal at
+//! 256 colours, 16, and truecolor (`opts.depths`) — the styles actually
+//! painted, so a muted cell on a selected row is checked as it shows — no
+//! action only the mouse reaches. Below the declared minimum it checks for
+//! the terminal-too-small screen instead.
+//!
+//! The default grid is 8 widths by 7 heights, the corners and the
+//! common sizes; `HEDDLE_SWEEP=full` (or `opts.full`) walks every size,
+//! 221 × 65 of them, and `opts.sizes` names the sizes itself.
+
+use lib.engine { rt_new, rt_frame, rt_turn, program_of }
+use lib.render_cells { paint }
+use lib.theme { theme_ctx }
+use lib.invariants { frame_invariants, mouse_problems }
+use lib.view { key_of }
+use lib.message { refuse }
+
+/// The widths of the default sweep: the narrowest, the common, the widest.
+share let SWEEP_WIDTHS = [20, 30, 40, 60, 80, 120, 160, 240]
+/// The heights of the default sweep.
+share let SWEEP_HEIGHTS = [6, 8, 12, 20, 30, 50, 70]
+/// The colour depths the sweep checks contrast at (`opts.depths`).
+share let SWEEP_DEPTHS = ["256", "16", "truecolor"]
+
+fn sw_full() = match os.get_env("HEDDLE_SWEEP") { Ok(v) => v == "full", Err(e) => false }
+
+/// The sizes a sweep visits under `opts` for a program declaring
+/// `min_size` (or `()`): the grid, the minimum, and one cell below it.
+share fn sweep_sizes(opts, min_size) = {
+    if opts.sizes != () => return opts.sizes
+    let full = opts.full == true || sw_full()
+    let ws = if full => range(20, 241) else => SWEEP_WIDTHS
+    let hs = if full => range(6, 71) else => SWEEP_HEIGHTS
+    let mut out = []
+    for w in ws { for h in hs { out = out + [(w, h)] } }
+    if min_size != () => {
+        out = out + [min_size, (min_size[0] - 1, min_size[1]), (min_size[0], min_size[1] - 1)]
+    }
+    filter(out, (s) => s[0] >= 1 && s[1] >= 1)
+}
+
+// The runtime a state is swept with: a driver's state keeps its own
+// (focus, scroll); a model gets a fresh one, built once.
+fn sw_base(program, st) = {
+    if typeof(st) == "Object" => st.state.rt
+    else => map_set(map_set(rt_new(program, #{ "size": (80, 24), "mode": "fullscreen", "caps": #{ "depth": "256", "unicode": true } }), "model", st), "booted", true)
+}
+
+fn sw_rt_at(base, size) = rt_frame(map_set(map_set(map_set(base, "size", size), "dirty", true), "grid", ()))
+
+fn sw_too_small(rt) = {
+    let tree = rt.tree
+    tree != () && key_of(tree) == "heddle:too-small"
+}
+
+/// Every problem of every state at every size: a list of
+/// `#{ state, size, kind, detail }` (empty when the program is sound).
+share fn sweep_report(program, states, opts = #{}) = {
+    let ms = program.min_size
+    let sizes = sweep_sizes(opts, ms)
+    let themes = opts.themes ?? ["light", "dark"]
+    let depths = opts.depths ?? SWEEP_DEPTHS
+    let keys = program.keys ?? []
+    let th = program_of(program).theme
+    // every background at every depth: the colours a terminal really shows
+    let mut combos = []
+    for bg in themes { for d in depths { combos = combos + [(bg, theme_ctx(th, bg, d))] } }
+    let mut out = []
+    for (si, st) in enumerate(states) {
+        let base = sw_base(program, st)
+        for size in sizes {
+            let rt = sw_rt_at(base, size)
+            let below = ms != () && (size[0] < ms[0] || size[1] < ms[1])
+            if below => {
+                if !sw_too_small(rt) => { out = out + [#{ "state": si, "size": size, "kind": "too_small", "detail": "below the declared minimum the terminal-too-small screen is not shown" }] }
+                continue
+            }
+            let frame = rt.frame
+            let focus = rt.focus
+            let mut probs = []
+            for (ti, combo) in enumerate(combos) {
+                let (bg, tctx) = combo
+                let grid = paint(frame, tctx, rt.glyphs)
+                let ps = if ti == 0 => frame_invariants(frame, grid, focus, bg) else => filter(frame_invariants(frame, grid, focus, bg), (p) => p.kind == "contrast")
+                probs = probs + ps
+            }
+            if si == 0 && size == sizes[0] => { probs = probs + mouse_problems(rt.tree, keys) }
+            out = out + map(probs, (p) => map_set(map_set(p, "state", si), "size", size))
+        }
+    }
+    out
+}
+
+fn sw_describe(p) = "state " + to_string(p.state) + " at " + to_string(p.size[0]) + "×" + to_string(p.size[1]) + ": " + p.kind + ": " + p.detail
+
+/// Sweep `program` over `states` (see the module notes) and fail with the
+/// problems found, the first of each kind named with its state and size.
+/// Answers the number of frames checked when there are none.
+share fn sweep(program, states, opts = #{}) = {
+    let probs = sweep_report(program, states, opts)
+    if len(probs) == 0 => return len(states) * len(sweep_sizes(opts, program.min_size))
+    let mut kinds = []
+    for p in probs { if !contains(kinds, p.kind) => { kinds = kinds + [p.kind] } }
+    let firsts = map(kinds, (k) => sw_describe(filter(probs, (p) => p.kind == k)[0]))
+    let counts = map(kinds, (k) => k + " ×" + to_string(len(filter(probs, (p) => p.kind == k))))
+    refuse("heddle.sweep: " + to_string(len(probs)) + " problems (" + join(counts, ", ") + "); the first of each:\n  - " + join(firsts, "\n  - "))
+    0
+}

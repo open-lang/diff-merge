@@ -1,0 +1,13 @@
+diff --git a/lib/debug.ol b/lib/debug.ol
+index f97d600..497edec 100644
+--- a/lib/debug.ol
++++ b/lib/debug.ol
+@@ -241,7 +241,7 @@ fn dbg_inputs_changed(a, b) = {
+     for i in range(0, len(a)) { if dbg_diff(a[i], b[i]) != () => { idx = idx + [i] } }
+     if len(idx) == 0 => "inputs equal but not comparable (a function among them: it never hits)"
+     else => {
+-        let i0 = idx[0]
++        let i0 = first(idx)
+         // where the first changed input changed: its path, its two values
+         let d = dbg_diff(a[i0], b[i0], "")
+         let at = if d == () || d[0] == "(itself)" => "" else => d[0]

@@ -1,0 +1,19 @@
+diff --git a/tests/backend_tty_test.ol b/tests/backend_tty_test.ol
+index 6d0096b..824b639 100644
+--- a/tests/backend_tty_test.ol
++++ b/tests/backend_tty_test.ol
+@@ -31,9 +31,9 @@ test "off a terminal the default backend is the line backend" {
+ }
+ 
+ test "the depth over ssh, where only TERM arrives: a terminal named for itself is truecolor" {
+-    let env = (term) => (name) => if name == "TERM" => term else => ""
+-    assert_eq(color_depth(env("xterm-ghostty"), true), "truecolor")
+-    assert_eq(color_depth(env("alacritty"), true), "truecolor")
+-    assert_eq(color_depth(env("xterm-256color"), true), "256")
+-    assert_eq(color_depth(env("xterm"), true), "16")
++    let environment_with_term = (term) => (name) => if name == "TERM" => term else => ""
++    assert_eq(color_depth(environment_with_term("xterm-ghostty"), true), "truecolor")
++    assert_eq(color_depth(environment_with_term("alacritty"), true), "truecolor")
++    assert_eq(color_depth(environment_with_term("xterm-256color"), true), "256")
++    assert_eq(color_depth(environment_with_term("xterm"), true), "16")
+ }

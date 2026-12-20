@@ -1,0 +1,21 @@
+diff --git a/lib/sweep.ol b/lib/sweep.ol
+index 956f34b..c154bde 100644
+--- a/lib/sweep.ol
++++ b/lib/sweep.ol
+@@ -22,6 +22,7 @@ use lib.theme { theme_ctx }
+ use lib.invariants { frame_invariants, mouse_problems }
+ use lib.view { key_of }
+ use lib.message { refuse }
++use lib.test { ts_is_driver }
+ 
+ /// The widths of the default sweep: the narrowest, the common, the widest.
+ share let SWEEP_WIDTHS = [20, 30, 40, 60, 80, 120, 160, 240]
+@@ -50,7 +51,7 @@ share fn sweep_sizes(opts, min_size) = {
+ // The runtime a state is swept with: a driver's state keeps its own
+ // (focus, scroll); a model gets a fresh one, built once.
+ fn sw_base(program, st) = {
+-    if typeof(st) == "Object" => st.state.rt
++    if ts_is_driver(st) => st.state.rt
+     else => map_set(map_set(rt_new(program, #{ "size": (80, 24), "mode": "fullscreen", "caps": #{ "depth": "256", "unicode": true } }), "model", st), "booted", true)
+ }
+ 

@@ -1,0 +1,455 @@
+//! test — drive a program headless, stub its effects, snapshot, fuzz, sweep.
+//!
+//! `drive(program, opts)` runs the real runtime (lib/engine.ol) against
+//! a headless terminal: the bytes of every frame are fed to an emulator
+//! (lib/vt.ol), and what the emulator shows must be what was painted, so
+//! a test reads the screen a person would see. The clock is controlled:
+//! it moves only when a test says `advance(ms)`.
+//!
+//!   drive(P, #{ size: (80, 24), effects: #{ tag: answer }, clock: 0,
+//!               mode: "fullscreen", caps: #{…}, args: […] })
+//!
+//! Inputs (each answers the next state; pipe them): `press(s, chord)`,
+//! `type(s, text)`, `paste(s, text)`, `click(s, target)`, `wheel(s,
+//! target, dir)`, `resize(s, w, h)`, `advance(s, ms)`, `settle(s)`,
+//! `send(s, msg)`. Reading back: `screen_text(s)` (or `s.text()`),
+//! `cells(s)`, `find(s, text)`, `focused(s)` (or `s.focused()`),
+//! `node(s, key)`, `model(s)`, `lines(s)`, `performed(s)`, `emitted(s)`.
+//!
+//! **Effects are stubbed by tag.** `effects` maps a tag to its answer:
+//! `Ok(v)` or `Err(e)`; a list of answers, used in turn; a function of
+//! the effect answering one; `"pending"` (never answers — for testing a
+//! spinner or a cancel); or `#{ after: ms, answer }` (answers when the
+//! clock reaches it). A `cmd` with `stream: true` takes `Ok([lines])`.
+//! Answers are delivered by `settle()`, which runs until nothing is
+//! pending; an effect no stub answers fails the test there, by name. No
+//! test starts a process or touches the network.
+
+use lib.engine { new_runtime, boot_runtime, run_runtime_turn, drain_all_runtime_output, finish_runtime, boot_problems }
+use lib.render_cells { grid_text, grid_style_text, grid_row_text }
+use lib.vt { new_terminal_emulator, feed_terminal_emulator, emulator_screen_grid, resize_terminal_emulator }
+use lib.view { find_key, prop, role_of, key_of }
+use lib.layout { placement, focus_order }
+use lib.message { refuse, message_of, is_record_value }
+use lib.keys { is_printable_chord }
+use lib.text { text_width as lib_text_width }
+
+// ── the driver's state ───────────────────────────────────────────────
+
+fn driver_with_readers(st) = {
+    { state: st,
+      text: () => driver_screen_text(st),
+      focused: () => st.rt.focus,
+      node: (k) => find_key(st.rt.tree, k),
+      model: () => st.rt.model,
+      find: (t) => find_text_on_screen(st, t),
+      lines: () => st.lines }
+}
+
+/// A driver's state from its plain data (what `replay` builds).
+share fn driver_of(st) = driver_with_readers(st)
+
+/// Whether `s` is a driver (`drive`'s record: its state and its readers)
+/// rather than a model, which may be a record too.
+share fn is_test_driver(s) = typeof(s) == "Object" && typeof(s.text) == "Function" && s.state != ()
+
+fn driver_state_of(s) = if is_test_driver(s) => s.state else => s
+
+fn driver_screen_grid(st) = emulator_screen_grid(st.vt)
+
+fn driver_screen_text(st) = {
+    let mode = st.rt.mode
+    if mode == "plain" || mode == "a11y" => join(st.lines, "\n") else => grid_text(driver_screen_grid(st))
+}
+
+fn find_text_on_screen(st, t) = {
+    let g = driver_screen_grid(st)
+    for y in 0..g.h {
+        let line = grid_row_text(g, y)
+        let at = str.index_of(line, t)
+        if at != () => {
+            // a column is a display column: measure the text before it
+            let before = str.substring(line, 0, at)
+            let mut x = 0
+            for c in str.graphemes(before) { x = x + (if c == "" => 0 else => lib_text_width(c)) }
+            return (x, y)
+        }
+    }
+    ()
+}
+
+
+// Compare the emulated screen with the painted grid, row by row.
+fn verify_screen_matches_frame(st) = {
+    let rt = st.rt
+    let mode = rt.mode
+    if mode != "fullscreen" && mode != "inline" => return ()
+    // an inline region starts at the emulator's top row until it scrolls
+    if mode == "inline" && st.vt.scrolled > 0 => return ()
+    let g = rt.grid
+    if g == () => return ()
+    let v = driver_screen_grid(st)
+    let vch = v.ch
+    let vst = v.st
+    for y in 0..min(g.h, v.h) {
+        if g.ch[y] != vch[y] || g.st[y] != vst[y] => {
+            refuse("heddle.test: the terminal shows something other than the frame at row " + to_string(y) + " (a diff bug):\n  painted:  " + grid_row_text(g, y) + "\n  terminal: " + grid_row_text(v, y))
+        }
+    }
+    ()
+}
+
+// ── stubs ────────────────────────────────────────────────────────────
+
+fn stub_result_to_answer(fx, r) = {
+    let kind = fx.fx
+    match r {
+        Ok(v) => if kind == "cmd" => { kind: "done", ok: true, value: v, stdout: if typeof(v) == "String" => v else => show(v), stderr: "", code: 0 } else => { kind: "done", ok: true, value: v },
+        Err(e) => if kind == "cmd" => { kind: "done", ok: false, error: show(e), stdout: "", stderr: show(e), code: 1 } else => { kind: "done", ok: false, error: show(e) }
+    }
+}
+
+fn is_result_value(v) = typeof(v) == "Result"
+
+// The answers a stub gives an effect: a list of `#{ due, answer }`, or
+// "pending", or () when no stub answers it.
+fn stub_answers_for_effect(st, fx, id) = {
+    let tag = fx.tag
+    let stubs = st.stubs
+    if tag == "heddle.watch" => return ("pending", st)
+    // a copy through the platform's copier: answered as done unless stubbed
+    if fx.fx == "clipboard" && (tag == () || !map_has_key(stubs, tag)) => return ([{ due: st.clock, answer: { id: id, kind: "done", ok: true, value: "test" } }], st)
+    if !map_has_key(stubs, tag) => return (if st.default_pending == true => "pending" else => (), st)
+    let raw = map_get(stubs, tag)
+    // a list is used in turn
+    let (one, st2) = if typeof(raw) == "List" => {
+        if len(raw) == 0 => ((), st) else => (raw[0], map_set(st, "stubs", map_set(stubs, tag, skip(raw, 1))))
+    } else => (raw, st)
+    let v = if typeof(one) == "Function" => one(fx) else => one
+    if v == () => return ((), st2)
+    if v == "pending" => return ("pending", st2)
+    let now = st2.clock
+    let (due, res) = if is_record_value(v) && v.after != () => (now + v.after, v.answer) else => (now, v)
+    let stream = fx.fx == "cmd" && (fx.opts ?? #{}).stream == true
+    let answers = if stream => match res {
+        Ok(lines) => {
+            let ls = if typeof(lines) == "List" => lines else => str.split(str.trim_end(show(lines)), "\n")
+            map(ls, (l) => { due: due, answer: { id: id, kind: "line", line: show(l) } }) + [{ due: due, answer: map_set(stub_result_to_answer(fx, Ok("")), "id", id) }]
+        },
+        Err(e) => [{ due: due, answer: map_set(stub_result_to_answer(fx, Err(e)), "id", id) }]
+    } else => [{ due: due, answer: map_set(stub_result_to_answer(fx, if is_result_value(res) => res else => Ok(res)), "id", id) }]
+    (answers, st2)
+}
+
+fn answer_requests_from_stubs(st0, requests) = {
+    let mut st = st0
+    for req in requests {
+        let fx = req.fx
+        let id = req.id
+        // text for a stream's input: nothing answers it (`stream_writes` reads it)
+        if fx.fx == "write_stream" => continue
+        if fx.fx == "suspend" => {
+            st = map_set(st, "scheduled", st.scheduled + [{ due: st.clock, answer: { id: 0, kind: "resumed" } }])
+            continue
+        }
+        let (answers, st2) = stub_answers_for_effect(st, fx, id)
+        st = st2
+        if answers == "pending" => { st = map_set(st, "pending_ok", st.pending_ok + [id]) }
+        else if answers == () => { st = map_set(st, "unanswered", st.unanswered + [{ id: id, fx: fx }]) }
+        else => { st = map_set(st, "scheduled", st.scheduled + answers) }
+    }
+    st
+}
+
+// Take what a turn produced: bytes to the emulator, requests to the stubs.
+fn absorb_turn_output(st0) = {
+    let d = drain_all_runtime_output(st0.rt)
+    let out_bytes = d.bytes
+    let requests = d.requests
+    let lines = d.lines
+    let mut st = #{ ...st0, "rt": d.rt, "performed": st0.performed + d.asked }
+    let emits = d.emits
+    if len(emits) > 0 => { st = map_set(st, "emitted", st.emitted + join(map(emits, (e) => e[1]), "")) }
+    if out_bytes != "" => {
+        st = map_set(map_set(st, "vt", feed_terminal_emulator(st.vt, out_bytes)), "written", st.written + str.length(out_bytes))
+    }
+    if len(lines) > 0 => { st = map_set(st, "lines", st.lines + lines) }
+    st = answer_requests_from_stubs(st, requests)
+    verify_screen_matches_frame(st)
+    st
+}
+
+fn run_driver_turn(st, items) = absorb_turn_output(map_set(st, "rt", run_runtime_turn(st.rt, items)))
+
+// ── starting ─────────────────────────────────────────────────────────
+
+/// The problems that stop `program` from starting (duplicate arms, key
+/// conflicts, unhandled messages, mouse-only actions): empty when sound.
+share fn boot_check(program, opts = #{}) = {
+    let rt = boot_runtime(new_runtime(program, { size: opts.size ?? (80, 24), args: opts.args ?? [] }))
+    let r = rt.refused
+    r ?? []
+}
+
+/// Run `program` headless (see the module notes for `opts`) and settle
+/// its first effects: the driver's state.
+share fn drive(program, opts = #{}) = {
+    let (w, h) = opts.size ?? (80, 24)
+    let clock = opts.clock ?? 0
+    let mode = opts.mode ?? "fullscreen"
+    let dcaps = map_merge({ depth: "256", unicode: true, sync: false, bg: "dark", osc52: true }, opts.caps ?? #{})
+    let rt0 = new_runtime(program, { size: (w, h), mode: mode, caps: dcaps, now: clock, args: opts.args ?? [], keys: opts.keys })
+    let rt1 = boot_runtime(if opts.keys == () => map_set(rt0, "keys", rt0.keys) else => rt0)
+    if rt1.refused != () => { refuse("heddle: the program refused to start:\n  - " + join(rt1.refused, "\n  - ")); return () }
+    let st = { rt: rt1, vt: new_terminal_emulator(w, h), stubs: opts.effects ?? #{}, clock: clock, scheduled: [],
+        unanswered: [], pending_ok: [], performed: [], emitted: "", written: 0, lines: [], auto_settle: opts.auto_settle == true,
+        default_pending: opts.default_effect == "pending" }
+    let st2 = absorb_turn_output(st)
+    driver_with_readers(if opts.settle == false => st2 else => settle_driver_state(st2))
+}
+
+// ── inputs ───────────────────────────────────────────────────────────
+
+fn settle_after_input(st) = if st.auto_settle => settle_driver_state(st) else => st
+
+fn send_input_event(s, ev) = driver_with_readers(settle_after_input(run_driver_turn(driver_state_of(s), [{ src: "input", event: ev }])))
+
+/// Press a chord (`"j"`, `"ctrl+d"`, `"enter"`), or each chord of a
+/// sequence (`"g g"`).
+share fn press(s, chord) = {
+    let mut out = s
+    for c in str.split(chord, " ") { if c != "" => { out = send_input_event(out, { type: "key", key: c }) } }
+    out
+}
+
+/// Type `text` a key at a time (each grapheme a key; a space is `space`).
+share fn type(s, text_) = {
+    let mut out = s
+    for g in str.graphemes(text_) { out = send_input_event(out, { type: "key", key: if g == " " => "space" else if g == "\n" => "enter" else => g }) }
+    out
+}
+
+/// Paste `text` (one bracketed paste).
+share fn paste(s, text_) = send_input_event(s, { type: "paste", text: text_ })
+
+fn click_target_position(s, target) = {
+    let st = driver_state_of(s)
+    if typeof(target) == "Tuple" => target
+    else => {
+        let rt = st.rt
+        let p = if rt.frame == () => () else => placement(rt.frame, target)
+        if p != () => {
+            let (vx, vy, vw, vh) = p.vis
+            (vx + vw / 2, vy + vh / 2)
+        } else => {
+            let at = find_text_on_screen(st, show(target))
+            if at == () => { refuse("heddle.test: nothing to click: no node \"" + show(target) + "\" and no such text on screen"); () } else => at
+        }
+    }
+}
+
+/// Click `target`: a node key, text on the screen, or `(x, y)`.
+share fn click(s, target) = {
+    let (x, y) = click_target_position(s, target)
+    send_input_event(s, { type: "mouse", action: "press", button: "left", x: x, y: y })
+}
+
+/// Turn the mouse wheel over `target`, `dir` `"up"` or `"down"`.
+share fn wheel(s, target, dir = "down") = {
+    let (x, y) = click_target_position(s, target)
+    send_input_event(s, { type: "mouse", action: "wheel", button: dir, x: x, y: y })
+}
+
+/// Resize the terminal to `w × h`.
+share fn resize(s, w, h) = {
+    let st = driver_state_of(s)
+    let st2 = map_set(st, "vt", resize_terminal_emulator(st.vt, w, h))
+    driver_with_readers(settle_after_input(run_driver_turn(st2, [{ src: "input", event: { type: "resize", cols: w, rows: h } }])))
+}
+
+/// Deliver `msg` (`"tag:arg"`, a map, a `msg`) to `update` directly.
+share fn send(s, m) = {
+    let st = driver_state_of(s)
+    let rt = st.rt
+    let rt2 = map_set(rt, "queue", rt.queue + [message_of(m)])
+    driver_with_readers(settle_after_input(run_driver_turn(map_set(st, "rt", rt2), [])))
+}
+
+// Deliver the answers due now, one a turn, as a real terminal's inbox
+// would see a stream's lines arrive apart.
+fn deliver_next_due_answer(st0) = {
+    let mut st = st0
+    let now = st.clock
+    let sched = st.scheduled
+    let ready = filter(sched, (a) => a.due <= now)
+    if len(ready) == 0 => return (st, false)
+    let first = ready[0]
+    let mut rest = []
+    let mut taken = false
+    for a in sched {
+        if !taken && a == first => { taken = true } else => { rest = rest + [a] }
+    }
+    st = map_set(st, "scheduled", rest)
+    st = run_driver_turn(st, [{ src: "fx", answer: first.answer }])
+    (st, true)
+}
+
+fn settle_driver_state(st0) = {
+    let mut st = st0
+    let mut rounds = 0
+    loop {
+        let (st2, did) = deliver_next_due_answer(st)
+        st = st2
+        // timers due now fire without moving the clock
+        let rt = st.rt
+        let due_now = len(filter(rt.timers, (t) => t.due <= st.clock)) > 0
+        if due_now => { st = run_driver_turn(st, [{ src: "tick", now: st.clock }]) }
+        if !did && !due_now => break
+        rounds = rounds + 1
+        if rounds > 10000 => { refuse("heddle.test: settle did not settle after 10000 rounds (an effect that answers by asking again?)"); break }
+    }
+    // an effect in flight that no stub answers fails the test, by name
+    let inflight = map_values(st.rt.inflight)
+    let waiting = filter(inflight, (rec) => contains(map(st.unanswered, (u) => u.id), rec.id))
+    if len(waiting) > 0 => {
+        let names = map(waiting, (rec) => {
+            let fx = rec.fx
+            "\"" + show(fx.tag) + "\" (" + fx.fx + (if fx.argv != () => " " + join(map(fx.argv, (a) => show(a)), " ") else => "") + ")"
+        })
+        refuse("heddle.test: unanswered effect " + join(names, ", ") + ": give drive an answer for it in effects, e.g. #{ \"" + show(first(waiting).fx.tag) + "\": Ok(\"…\") }, or \"pending\"")
+    }
+    st
+}
+
+/// Run until no message or answer is pending at the current clock:
+/// stubbed answers delivered, timers due now fired. An effect no stub
+/// answers fails here, by name.
+share fn settle(s) = driver_with_readers(settle_driver_state(driver_state_of(s)))
+
+/// Move the clock `ms` forward: timers, intervals, delayed answers, and
+/// animation frames due by then happen, in order, then everything settles.
+share fn advance(s, ms) = {
+    let mut st = driver_state_of(s)
+    let target = st.clock + ms
+    loop {
+        let rt = st.rt
+        let mut next = target
+        for t in rt.timers { if t.due < next => { next = t.due } }
+        for (id, sub) in entries(rt.subs) { let n = sub.next; if n != () && n < next => { next = n } }
+        let anim = rt.anim_due
+        if anim != () && anim < next => { next = anim }
+        for a in st.scheduled { if a.due < next => { next = a.due } }
+        let at = max(next, st.clock)
+        st = map_set(st, "clock", at)
+        st = run_driver_turn(st, [{ src: "tick", now: at }])
+        st = settle_driver_state(st)
+        if at >= target => break
+    }
+    driver_with_readers(st)
+}
+
+/// Answer the effect in flight under `tag` with `result` (`Ok`/`Err`) now.
+share fn answer(s, tag, result) = {
+    let st = driver_state_of(s)
+    let found = filter(map_values(st.rt.inflight), (rec) => rec.tag == tag)
+    if len(found) == 0 => { refuse("heddle.test: no effect \"" + tag + "\" is in flight to answer"); return s }
+    let rec = found[0]
+    let a = map_set(stub_result_to_answer(rec.fx, result), "id", rec.id)
+    driver_with_readers(run_driver_turn(st, [{ src: "fx", answer: a }]))
+}
+
+// ── streams ──────────────────────────────────────────────────────────
+// A subscription's child (a `stream`), stubbed `"pending"`, is played by
+// the test: its output lines sent one at a time, its end, and what the
+// program wrote to its input read back.
+
+fn running_stream_record(st, tag) = {
+    let fl = filter(map_values(st.rt.inflight), (r) => show(r.tag) == show(tag)
+        && r.fx.watch == () && (r.fx.opts ?? #{}).stream == true)
+    last(fl)
+}
+
+/// The stream `tag` (a subscription's child) says `line`: the program
+/// hears it as the child's output, then everything settles. A test plays
+/// a recorded child this way (stub the stream's tag `"pending"`).
+share fn stream_line(s, tag, line) = {
+    let st = driver_state_of(s)
+    let rec = running_stream_record(st, tag)
+    if rec == () => { refuse("heddle.test: no stream \"" + show(tag) + "\" is running"); return s }
+    driver_with_readers(settle_driver_state(run_driver_turn(st, [{ src: "fx", answer: { id: rec.id, kind: "line", line: line } }])))
+}
+
+/// The stream `tag`'s child exits with `code` (a crash: not 0).
+share fn stream_end(s, tag, code = 0) = {
+    let st = driver_state_of(s)
+    let rec = running_stream_record(st, tag)
+    if rec == () => s else => driver_with_readers(settle_driver_state(run_driver_turn(st, [{ src: "fx", answer: { id: rec.id, kind: "done", ok: code == 0, code: code, stdout: "", stderr: "",
+        value: "", error: if code == 0 => () else => "exit " + to_string(code) } }])))
+}
+
+/// Whether the stream `tag` is running.
+share fn stream_running(s, tag) = running_stream_record(driver_state_of(s), tag) != ()
+
+/// Everything written to the stream `tag` so far (`write_stream`), in order.
+share fn stream_writes(s, tag) = map(filter(performed(s), (fx) => fx.fx == "write_stream" && show(fx.tag) == show(tag)), (fx) => fx.text)
+
+// ── reading back ─────────────────────────────────────────────────────
+
+/// The screen as text (plain and accessible modes: the lines printed).
+share fn screen_text(s) = driver_screen_text(driver_state_of(s))
+/// The emulated screen as a grid: `#{ w, h, ch, st, cursor }`.
+share fn cells(s) = driver_screen_grid(driver_state_of(s))
+/// Where `text` first shows on screen, `(x, y)`, or `()`.
+share fn find(s, text_) = find_text_on_screen(driver_state_of(s), text_)
+/// The key of the focused node, or `()`.
+share fn focused(s) = driver_state_of(s).rt.focus
+/// The node with `key` in the current view, or `()`.
+share fn node(s, key) = find_key(driver_state_of(s).rt.tree, key)
+/// The program's model.
+share fn model(s) = driver_state_of(s).rt.model
+/// The lines printed by the plain or accessible renderer so far.
+share fn lines(s) = driver_state_of(s).lines
+/// Every effect the program asked for, in order: the asynchronous ones
+/// and the rest (`focus`, `clipboard`, `emit`, `announce`, `quit`, …).
+share fn performed(s) = driver_state_of(s).performed
+/// What the program wrote to stdout with `emit`, as it reached it: raw in
+/// plain mode, sanitised in the accessible stream, and in full-screen or
+/// inline only after `finish` (held until the terminal is restored).
+share fn emitted(s) = driver_state_of(s).emitted
+/// The runtime's state (for what the readers above do not cover).
+share fn runtime_of(s) = driver_state_of(s).rt
+/// The exit code once the program quit, else `()`.
+share fn exit_code(s) = driver_state_of(s).rt.quit
+/// The cursor on screen, `(x, y)`, or `()` when hidden.
+share fn cursor(s) = driver_screen_grid(driver_state_of(s)).cursor
+/// What the program printed to stdout at exit (its `result`), after `finish`.
+share fn result_lines(s) = driver_state_of(s).result ?? []
+/// The clock, in ms.
+share fn clock(s) = driver_state_of(s).clock
+/// The number of bytes written to the terminal so far.
+share fn bytes_written(s) = driver_state_of(s).written
+
+/// The run ended the way the runtime ends it: the final lines of plain
+/// output printed, an inline region left in the scrollback.
+share fn finish(s) = {
+    let st = driver_state_of(s)
+    let (rt, bytes, flines) = finish_runtime(st.rt)
+    let st2 = #{ ...st, "rt": rt, "lines": st.lines + flines, "result": rt.result_lines ?? [], "emitted": st.emitted + join(rt.emit_after ?? [], "") }
+    driver_with_readers(if bytes == "" => st2 else => map_set(st2, "vt", feed_terminal_emulator(st2.vt, bytes)))
+}
+
+// ── snapshots ────────────────────────────────────────────────────────
+
+/// Pin the screen's text (and with `#{ styles: true }` its styles) under
+/// `__snapshots__/<name>.snap` beside the test file: the first run
+/// writes it, later runs compare, and `HEDDLE_UPDATE_SNAPSHOTS=1`
+/// accepts the new screen.
+share fn snapshot(s, name, opts = #{}) = {
+    let st = driver_state_of(s)
+    let body = screen_text(s)
+    let styles = if opts.styles == true && st.rt.grid != () => "\n── styles ──\n" + grid_style_text(driver_screen_grid(st)) else => ""
+    let upd = match os.get_env("HEDDLE_UPDATE_SNAPSHOTS") { Ok(v) => v != "" && v != "0", Err(e) => false }
+    if upd => { os.set_env("OLANG_UPDATE_SNAPSHOTS", "1") }
+    let r = testing.snapshot(name, body + styles)
+    s
+}

@@ -1,0 +1,29 @@
+diff --git a/examples/board/app.ol b/examples/board/app.ol
+index 97393f6..791aa3a 100644
+--- a/examples/board/app.ol
++++ b/examples/board/app.ol
+@@ -21,13 +21,13 @@ share let KEYS = [
+ fn script(name, steps) = "i=0; while [ $i -lt " + to_string(steps) + " ]; do i=$((i+1)); echo \"progress $i/" + to_string(steps) + " " + name + " step $i\"; sleep 0.3; done"
+ 
+ /// The effect that runs job `name`: its output streams back line by line.
+-share fn job_fx(name, steps) = cmd("job", ["sh", "-c", script(name, steps)], { stream: true, key: "job:" + name })
++share fn job_effect(name, steps) = cmd("job", ["sh", "-c", script(name, steps)], { stream: true, key: "job:" + name })
+ 
+ fn job_state(name, steps) = { name: name, steps: steps, done: 0, state: "running" }
+ 
+ fn init(args) = {
+     let jobs = map(JOBS, (j) => job_state(j[0], j[1]))
+-    ({ jobs: jobs, log: [], toasts: [], now: 0 }, map(JOBS, (j) => job_fx(j[0], j[1])))
++    ({ jobs: jobs, log: [], toasts: [], now: 0 }, map(JOBS, (j) => job_effect(j[0], j[1])))
+ }
+ 
+ fn name_of(key_) = if key_ == () => "" else => str.substring(key_, 4, str.length(key_))
+@@ -58,7 +58,7 @@ fn update(m, msg) = match msg.tag {
+     "retry" => {
+         let failed = filter(m.jobs, (j) => j.state == "failed")
+         let m2 = fold(failed, m, (acc, j) => set_job(acc, j.name, (x) => job_state(x.name, x.steps)))
+-        (m2, map(failed, (j) => job_fx(j.name, j.steps)))
++        (m2, map(failed, (j) => job_effect(j.name, j.steps)))
+     },
+     "cancel_all" => {
+         let running = filter(m.jobs, (j) => j.state == "running")

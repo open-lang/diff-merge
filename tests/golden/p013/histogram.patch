@@ -1,0 +1,109 @@
+diff --git a/lib/canvas.ol b/lib/canvas.ol
+index 3ed0dc5..4475479 100644
+--- a/lib/canvas.ol
++++ b/lib/canvas.ol
+@@ -25,6 +25,19 @@
+ 
+ use lib.view { column, row }
+ 
++// The fewest and the most pixels a unit of the plane may take when a
++// zoom gives no `min` or `max`.
++let VIEWPORT_SMALLEST_SCALE = 0.000001
++let VIEWPORT_LARGEST_SCALE = 1000000.0
++// The least and the most one wheel event may zoom by.
++let WHEEL_SMALLEST_ZOOM = 0.5
++let WHEEL_LARGEST_ZOOM = 2.0
++// The least and the most one pinch event's `delta` may be.
++let PINCH_SMALLEST_DELTA = -0.5
++let PINCH_LARGEST_DELTA = 1.0
++// The props a stand-in takes from its caller only when they are given.
++let FOLLOW_OPTIONAL_PROPS = ["description", "actions"]
++
+ /// A view of a plane: the plane's `x` and `y` at the canvas's top left,
+ /// and the pixels a unit takes across (`kx`) and down (`ky`).
+ share fn viewport(x = 0.0, y = 0.0, kx = 1.0, ky = 1.0) = { x: to_float(x), y: to_float(y), kx: to_float(kx), ky: to_float(ky) }
+@@ -52,17 +65,17 @@ share fn viewport_panned(vp, dx, dy) = vp |> map_set("x", vp.x - to_float(dx) /
+ /// may take).
+ share fn viewport_zoomed(vp, factor, sx, sy, opts = #{}) = {
+     let axis = opts.axis ?? "both"
+-    let lo = to_float(opts.min ?? 0.000001)
+-    let hi = to_float(opts.max ?? 1000000.0)
+-    let f = to_float(factor)
++    let smallest_scale = to_float(opts.min ?? VIEWPORT_SMALLEST_SCALE)
++    let largest_scale = to_float(opts.max ?? VIEWPORT_LARGEST_SCALE)
++    let zoom = to_float(factor)
+     let kx = vp.kx
+     let ky = vp.ky
+-    let kx2 = if axis == "y" => kx else => clamp(kx * f, lo, hi)
+-    let ky2 = if axis == "x" => ky else => clamp(ky * f, lo, hi)
++    let zoomed_kx = if axis == "y" => kx else => clamp(kx * zoom, smallest_scale, largest_scale)
++    let zoomed_ky = if axis == "x" => ky else => clamp(ky * zoom, smallest_scale, largest_scale)
+     // the point under (sx, sy) stays there
+-    let wx = viewport_plane_x(vp, sx)
+-    let wy = viewport_plane_y(vp, sy)
+-    { x: wx - to_float(sx) / kx2, y: wy - to_float(sy) / ky2, kx: kx2, ky: ky2 }
++    let plane_x = viewport_plane_x(vp, sx)
++    let plane_y = viewport_plane_y(vp, sy)
++    { x: plane_x - to_float(sx) / zoomed_kx, y: plane_y - to_float(sy) / zoomed_ky, kx: zoomed_kx, ky: zoomed_ky }
+ }
+ 
+ /// The rate a wheel zooms at: `exp(dy · rate)` a turn.
+@@ -77,8 +90,8 @@ share fn viewport_after_wheel(vp, arg, opts = #{}) = {
+     let dx = to_float(arg.dx ?? 0.0)
+     let dy = to_float(arg.dy ?? 0.0)
+     if arg.mod == true || arg.ctrl == true => {
+-        let f = clamp(math.exp(dy * VIEWPORT_WHEEL_ZOOM_RATE), 0.5, 2.0)
+-        viewport_zoomed(vp, f, arg.x ?? 0.0, arg.y ?? 0.0, opts)
++        let zoom = clamp(math.exp(dy * VIEWPORT_WHEEL_ZOOM_RATE), WHEEL_SMALLEST_ZOOM, WHEEL_LARGEST_ZOOM)
++        viewport_zoomed(vp, zoom, arg.x ?? 0.0, arg.y ?? 0.0, opts)
+     }
+     else if arg.shift == true && dx == 0.0 => viewport_panned(vp, dy, 0.0)
+     else => viewport_panned(vp, dx, dy)
+@@ -87,8 +100,8 @@ share fn viewport_after_wheel(vp, arg, opts = #{}) = {
+ /// The viewport after a pinch (a canvas's `on_pinch` argument): zoomed by
+ /// `1 + delta` around the pointer. `opts` as `viewport_zoomed`'s.
+ share fn viewport_after_pinch(vp, arg, opts = #{}) = {
+-    let d = clamp(to_float(arg.delta ?? 0.0), -0.5, 1.0)
+-    viewport_zoomed(vp, 1.0 + d, arg.x ?? 0.0, arg.y ?? 0.0, opts)
++    let delta = clamp(to_float(arg.delta ?? 0.0), PINCH_SMALLEST_DELTA, PINCH_LARGEST_DELTA)
++    viewport_zoomed(vp, 1.0 + delta, arg.x ?? 0.0, arg.y ?? 0.0, opts)
+ }
+ 
+ /// The operation that draws the plane through `vp` (close it with
+@@ -97,8 +110,8 @@ share fn viewport_after_pinch(vp, arg, opts = #{}) = {
+ share fn viewport_push_operation(vp, clip = ()) = {
+     let kx = vp.kx
+     let ky = vp.ky
+-    let op = { op: "push", translate: (0.0 - vp.x * kx, 0.0 - vp.y * ky), scale: (kx, ky) }
+-    if clip == () => op else => map_set(op, "clip", clip)
++    let push = { op: "push", translate: (0.0 - vp.x * kx, 0.0 - vp.y * ky), scale: (kx, ky) }
++    if clip == () => push else => map_set(push, "clip", clip)
+ }
+ 
+ /// A shape on a canvas said to assistive output: an element `key` over
+@@ -108,15 +121,16 @@ share fn viewport_push_operation(vp, clip = ()) = {
+ /// give the canvas `active: key`. `props`: `role` (`"button"` unless
+ /// given), `description`, `actions` (its assistive actions).
+ share fn canvas_follow(key, box, size, name, props = #{}) = {
+-    let (bx, by, bw, bh) = box
+-    let (cw, ch) = size
+-    let x = clamp(to_float(bx), 0.0, max(0.0, to_float(cw) - 1.0))
+-    let y = clamp(to_float(by), 0.0, max(0.0, to_float(ch) - 1.0))
+-    let w = max(1.0, min(to_float(bw) - max(0.0, x - to_float(bx)), to_float(cw) - x))
+-    let h = max(1.0, min(to_float(bh) - max(0.0, y - to_float(by)), to_float(ch) - y))
+-    let own = { key: key, width: w, height: h, name: name, inert: true, a11y_role: props.role ?? "button" }
+-    let own2 = fold(["description", "actions"], own, (acc, k) => if map_get(props, k) == () => acc else => map_set(acc, k, map_get(props, k)))
+-    column({ key: key + ":at", width: "fill", height: "fill", inert: true, pad: (y, 0, 0, x) }, [row(own2, [])])
++    let (box_x, box_y, box_width, box_height) = box
++    let (canvas_width, canvas_height) = size
++    let x = clamp(to_float(box_x), 0.0, max(0.0, to_float(canvas_width) - 1.0))
++    let y = clamp(to_float(box_y), 0.0, max(0.0, to_float(canvas_height) - 1.0))
++    let width = max(1.0, min(to_float(box_width) - max(0.0, x - to_float(box_x)), to_float(canvas_width) - x))
++    let height = max(1.0, min(to_float(box_height) - max(0.0, y - to_float(box_y)), to_float(canvas_height) - y))
++    let fixed_props = { key: key, width: width, height: height, name: name, inert: true, a11y_role: props.role ?? "button" }
++    let element_props = fold(FOLLOW_OPTIONAL_PROPS, fixed_props, (props_so_far, optional) =>
++        if map_get(props, optional) == () => props_so_far else => map_set(props_so_far, optional, map_get(props, optional)))
++    column({ key: key + ":at", width: "fill", height: "fill", inert: true, pad: (y, 0, 0, x) }, [row(element_props, [])])
+ }
+ 
+ test "a viewport pans with the fingers and zooms around the pointer" {

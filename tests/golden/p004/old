@@ -1,0 +1,351 @@
+//! backend — the seam between the runtime and a terminal.
+//!
+//! The runtime talks to a terminal only through a *backend*: a map of
+//! functions. A real TTY backend (built on olang's `tty` module, milestone
+//! H0) plugs in here; so do the line backend (plain and accessible
+//! output on stdout) and the headless backend (a scripted terminal in
+//! memory, for running the real loop in a test).
+//!
+//!   name        a word for messages: "tty", "line", "headless"
+//!   is_tty      is the output a terminal?
+//!   size()      `(cols, rows)`
+//!   write(s)    write `s` unbuffered, all of it, now
+//!   enter(o)    take the terminal: `o` is `#{ raw, alt_screen, mouse,
+//!               paste, focus_events, kitty }`, each a Bool. `Ok(())` or
+//!               `Err(text)`. Must arrange that a later `leave` (and the
+//!               process ending, and a panic) restores everything it changed
+//!   leave()     give the terminal back; idempotent, never raises
+//!   listen(c)   start delivering decoded input to channel `c`, each as
+//!               `#{ "src": "input", "event": ev }`, from a task of the
+//!               backend's own (the runtime's effect answers arrive on the
+//!               same channel)
+//!   query(s, ms) write a query `s` and answer `Ok(reply)` within `ms`,
+//!               or `Err("timeout")` / `Err("unsupported")`
+//!   now()       monotonic milliseconds
+//!   env(name)   an environment variable, or `()`
+//!   suspend()   optional: stop the process for the shell (`ctrl+z`) with
+//!               the terminal restored, and take it back on `fg`
+//!   foreground(argv) optional: run a child attached to the terminal (the
+//!               `$EDITOR` hand-off), `Ok(exit code)` or `Err(text)`
+//!
+//! Input events, as a backend decodes them:
+//!
+//!   #{ type: "key", key: chord }            chord in `parse_chord`'s spelling
+//!                                           (`chord_of(key, mods)` makes one):
+//!                                           "j", "G", "ctrl+d", "alt+enter",
+//!                                           "shift+tab", "f5", "space", "中"
+//!   #{ type: "paste", text }                one bracketed paste, whole
+//!   #{ type: "mouse", action, button, x, y } action "press" | "release" |
+//!                                           "drag" | "wheel"; button "left" |
+//!                                           "middle" | "right" | "up" | "down";
+//!                                           x, y zero-based cells
+//!   #{ type: "resize", cols, rows }
+//!   #{ type: "focus", focused }             the terminal window gained or lost focus
+//!   #{ type: "signal", name }               "term", "hup", "int", "tstp",
+//!                                           "cont", "eof"
+//!
+//! Capabilities are detected, never assumed (`detect_caps`), and the mode
+//! is chosen per run (`choose_mode`).
+
+use lib.theme { background_of_osc11 }
+use lib.keys { parse_chord }
+
+// ── capabilities ─────────────────────────────────────────────────────
+
+fn environment_value_or_empty(env, name) = {
+    let v = env(name)
+    v ?? ""
+}
+
+fn lowercase_text(s) = str.to_lower(s)
+
+// Terminals whose `TERM` names them and not their depth. Over ssh the
+// name is all that arrives (`COLORTERM` and `TERM_PROGRAM` stay behind).
+let TRUECOLOR_TERMINAL_NAMES = ["kitty", "wezterm", "ghostty", "alacritty", "foot", "contour"]
+
+/// The colour depth the environment allows: `"truecolor"`, `"256"`,
+/// `"16"`, or `"none"`. `NO_COLOR` wins; `CLICOLOR_FORCE` guarantees at
+/// least 16 even off a terminal; `COLORTERM` and `TERM` say the rest.
+share fn color_depth(env, is_tty) = {
+    let no = environment_value_or_empty(env, "NO_COLOR")
+    if no != "" => return "none"
+    let force = environment_value_or_empty(env, "CLICOLOR_FORCE")
+    let forced = force != "" && force != "0"
+    let term = lowercase_text(environment_value_or_empty(env, "TERM"))
+    if !is_tty && !forced => return "none"
+    if term == "dumb" && !forced => return "none"
+    let ct = lowercase_text(environment_value_or_empty(env, "COLORTERM"))
+    if ct == "truecolor" || ct == "24bit" => "truecolor"
+    else if str.contains(term, "direct") || any(TRUECOLOR_TERMINAL_NAMES, (name) => str.contains(term, name)) => "truecolor"
+    else if str.contains(term, "256") => "256"
+    else if environment_value_or_empty(env, "WT_SESSION") != "" => "truecolor"
+    else if environment_value_or_empty(env, "TERM_PROGRAM") == "iTerm.app" || environment_value_or_empty(env, "TERM_PROGRAM") == "WezTerm" || environment_value_or_empty(env, "TERM_PROGRAM") == "vscode" => "truecolor"
+    else if environment_value_or_empty(env, "TERM_PROGRAM") == "Apple_Terminal" => "256"
+    else => "16"
+}
+
+/// Can the terminal and locale show box drawing and the other Unicode
+/// glyphs? `HEDDLE_ASCII=1` says no; a UTF-8 locale or a modern terminal
+/// says yes; the Linux console and an unknown locale say no.
+share fn unicode_ok(env) = {
+    if environment_value_or_empty(env, "HEDDLE_ASCII") == "1" => return false
+    if lowercase_text(environment_value_or_empty(env, "TERM")) == "linux" => return false
+    let loc = lowercase_text(environment_value_or_empty(env, "LC_ALL") + " " + environment_value_or_empty(env, "LC_CTYPE") + " " + environment_value_or_empty(env, "LANG"))
+    if str.contains(loc, "utf-8") || str.contains(loc, "utf8") => return true
+    environment_value_or_empty(env, "WT_SESSION") != "" || environment_value_or_empty(env, "TERM_PROGRAM") != "" || str.contains(lowercase_text(environment_value_or_empty(env, "TERM")), "kitty")
+}
+
+fn terminal_query_reply(query, seq, ms) = match attempt(() => query(seq, ms)) {
+    Ok(r) => match r { Ok(text_) => text_, Err(e) => () },
+    Err(e) => ()
+}
+
+/// The terminal's capabilities: `#{ depth, unicode, sync, bg, paste,
+/// mouse, focus_events, kitty, osc52 }`. `env` reads the environment and
+/// `query(seq, ms)` asks the terminal (or is `()` off a terminal): DEC
+/// 2026 for synchronized output, OSC 11 for the background (100 ms, then
+/// `COLORFGBG`, then `"dark"`), the kitty keyboard protocol's `CSI ? u`.
+share fn detect_caps(env, is_tty, query = ()) = {
+    let depth = color_depth(env, is_tty)
+    let can_ask = is_tty && query != ()
+    let sync_reply = if can_ask => terminal_query_reply(query, "\u{1b}[?2026$p", 100) else => ()
+    let sync = sync_reply != () && (str.contains(sync_reply, "2026;1$y") || str.contains(sync_reply, "2026;2$y"))
+    let bg_reply = if can_ask => terminal_query_reply(query, "\u{1b}]11;?\u{1b}\\", 100) else => ()
+    let fgbg = environment_value_or_empty(env, "COLORFGBG")
+    let bg_from_env = if fgbg == "" => () else => {
+        let parts = str.split(fgbg, ";")
+        let last = unwrap_or(str.parse_int(parts[len(parts) - 1]), 0)
+        if last == 7 || last == 15 => "light" else => "dark"
+    }
+    let bg0 = if bg_reply == () => () else => background_of_osc11(bg_reply)
+    let bg = bg0 ?? (bg_from_env ?? "dark")
+    let kitty_reply = if can_ask => terminal_query_reply(query, "\u{1b}[?u", 100) else => ()
+    let kitty = kitty_reply != () && str.contains(kitty_reply, "?") && str.ends_with(kitty_reply, "u")
+    let prog = environment_value_or_empty(env, "TERM_PROGRAM")
+    let osc52 = environment_value_or_empty(env, "HEDDLE_OSC52") == "1" || contains(["iTerm.app", "WezTerm", "vscode"], prog) || str.contains(lowercase_text(environment_value_or_empty(env, "TERM")), "kitty") || environment_value_or_empty(env, "WT_SESSION") != "" || str.contains(lowercase_text(environment_value_or_empty(env, "TERM")), "foot")
+    { depth: depth, unicode: unicode_ok(env), sync: sync, bg: bg, paste: is_tty, mouse: is_tty,
+       focus_events: is_tty, kitty: kitty, osc52: osc52 && environment_value_or_empty(env, "HEDDLE_OSC52") != "0" }
+}
+
+// ── the mode ─────────────────────────────────────────────────────────
+
+fn command_line_flag_value(args, name) = {
+    for (i, a) in enumerate(args) {
+        if a == name && i + 1 < len(args) => return args[i + 1]
+        if starts_with(a, name + "=") => return str.substring(a, str.length(name) + 1, str.length(a))
+    }
+    ()
+}
+
+/// The mode this run renders in: `"fullscreen"`, `"inline"`, `"plain"`,
+/// `"a11y"`, or `"auto"` (decided by the first frame's height).
+/// `--heddle-a11y` or `HEDDLE_A11Y=1` asks for accessible output, which
+/// wins; otherwise stdout that is not a terminal, or `TERM=dumb`, is
+/// plain whatever was asked;
+/// `--heddle-mode` and then `HEDDLE_MODE` override the program's `mode`.
+share fn choose_mode(program_mode, env, args, is_tty) = {
+    let term = lowercase_text(environment_value_or_empty(env, "TERM"))
+    // asked for, the accessible stream wins: it is lines, safe anywhere
+    let a11y = contains(args, "--heddle-a11y") || environment_value_or_empty(env, "HEDDLE_A11Y") == "1"
+    if a11y => return "a11y"
+    if !is_tty || term == "dumb" => return "plain"
+    let flag = command_line_flag_value(args, "--heddle-mode")
+    let envm = environment_value_or_empty(env, "HEDDLE_MODE")
+    let asked = flag ?? (if envm != "" => envm else => program_mode ?? "auto")
+    if contains(["fullscreen", "inline", "plain", "a11y", "auto"], asked) => asked else => "auto"
+}
+
+/// The program's own arguments: `args` without the `--heddle-…` flags.
+share fn program_args(args) = {
+    let mut out = []
+    let mut skip_next = false
+    for a in args {
+        if skip_next => { skip_next = false; continue }
+        if a == "--heddle-mode" => { skip_next = true; continue }
+        if starts_with(a, "--heddle-") => continue
+        out = out + [a]
+    }
+    out
+}
+
+// ── the line backend ─────────────────────────────────────────────────
+
+fn terminal_size_from_environment(env) = {
+    let c = unwrap_or(str.parse_int(environment_value_or_empty(env, "COLUMNS")), 80)
+    let r = unwrap_or(str.parse_int(environment_value_or_empty(env, "LINES")), 24)
+    (if c > 0 => c else => 80, if r > 0 => r else => 24)
+}
+
+fn read_os_environment_variable(name) = match os.get_env(name) { Ok(v) => v, Err(e) => () }
+
+/// The event a typed line stands for, for line input: a key name or a
+/// single character is that key, an empty line is `enter`, anything else
+/// is pasted.
+share fn line_event(line) = {
+    if line == "" => return { type: "key", key: "enter" }
+    let t = str.trim(line)
+    match parse_chord(t) {
+        Ok(c) => if !str.contains(c, " ") && (len(str.graphemes(t)) == 1 || str.length(t) > 1) && (str.contains(c, "+") || len(str.graphemes(c)) == 1 || contains(["enter", "esc", "tab", "backspace", "delete", "up", "down", "left", "right", "home", "end", "pgup", "pgdown", "space", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12", "shift+tab"], c)) => { type: "key", key: c } else => { type: "paste", text: line },
+        Err(e) => { type: "paste", text: line }
+    }
+}
+
+fn send_stdin_lines_to_inbox(inbox) = {
+    let mut going = true
+    while going {
+        match os.read_line() {
+            Ok(line) => { chan.send(inbox, { src: "input", event: line_event(line) }) },
+            Err(e) => {
+                let _ = chan.send(inbox, { src: "input", event: { type: "signal", name: "eof" } })
+                going = false
+            }
+        }
+    }
+    ()
+}
+
+/// The line backend: output to stdout as lines (`print` and `os.flush`),
+/// no raw mode, no escape sequences of its own. With `interactive`, input
+/// is read a line at a time from stdin (a key name or text per line) —
+/// what the accessible mode uses where there is no TTY module yet.
+share fn line_backend(interactive = false) = {
+    name: "line",
+    is_tty: os.is_tty(),
+    size: () => terminal_size_from_environment(read_os_environment_variable),
+    write: (s) => { print(s); os.flush() },
+    enter: (o) => Ok(()),
+    leave: () => (),
+    listen: (inbox) => if interactive => { let t = spawn send_stdin_lines_to_inbox(inbox); () } else => (),
+    query: (s, ms) => Err("unsupported"),
+    now: () => time.monotonic_ms(),
+    env: read_os_environment_variable
+}
+
+// ── the tty backend ──────────────────────────────────────────────────
+
+/// A `tty` event as the runtime reads one (see the module notes), or `()`
+/// for what Heddle has no use for (a mouse moving with no button down, a
+/// sideways wheel). The key keeps the `chord` olang spells in Heddle's
+/// own spelling, normalised through `parse_chord`.
+share fn tty_event(ev) = {
+    let kind = ev.kind
+    if kind == "key" => {
+        let c = ev.chord
+        let key = match parse_chord(c ?? "") { Ok(k) => k, Err(e) => c }
+        if key == () || key == "" => () else => { type: "key", key: key }
+    }
+    else if kind == "paste" => { type: "paste", text: ev.text }
+    else if kind == "mouse" => {
+        let action = ev.action
+        let button = ev.button
+        let ours = if action == "down" => "press" else if action == "up" => "release" else if action == "drag" => "drag" else if action == "wheel" => "wheel" else => ()
+        if ours == () || (ours == "wheel" && button != "up" && button != "down") => ()
+        else => { type: "mouse", action: ours, button: button, x: ev.x, y: ev.y }
+    }
+    else if kind == "resize" => { type: "resize", cols: ev.cols, rows: ev.rows }
+    else if kind == "focus" => { type: "focus", focused: ev.on == true }
+    else if kind == "signal" => { type: "signal", name: ev.name }
+    else => ()
+}
+
+// The relay from one entered session's events to the runtime's inbox: it
+// ends when `leave` closes the session's channel (a re-enter starts
+// another). It holds only channels, so it may run on a task.
+fn relay_terminal_events_to_inbox(events, inbox) = {
+    let mut going = true
+    while going {
+        match chan.recv(events) {
+            Ok(ev) => { let e = tty_event(ev); if e != () => { let _ = chan.send(inbox, { src: "input", event: e }) } else => () },
+            Err(why) => { going = false }
+        }
+    }
+    ()
+}
+
+fn start_terminal_event_relay(handle, inbox) = {
+    let events = tty.events(handle)
+    let t = spawn relay_terminal_events_to_inbox(events, inbox)
+    ()
+}
+
+/// The terminal itself, on olang's `tty` module: raw mode, the alternate
+/// screen, the reporting modes, decoded input, unbuffered writes, and
+/// queries. olang's guard restores the terminal on every way out of the
+/// process (an exit, an uncaught raise, a panic, SIGTERM/SIGHUP/SIGINT);
+/// `leave` is the orderly way. Leaving and entering again (the editor,
+/// suspend) starts a fresh relay into the same inbox. Off a terminal,
+/// `enter` refuses and `run` falls back to the line backend.
+share fn tty_backend() = {
+    let st = cell({ handle: (), inbox: () })
+    {
+        name: "tty",
+        is_tty: tty.is_tty(),
+        size: () => match tty.size() { Ok(p) => p, Err(e) => terminal_size_from_environment(read_os_environment_variable) },
+        write: (s) => {
+            let h = cell.get(st).handle
+            if h == () => { print(s); os.flush() } else => { let _ = tty.write(h, s); () }
+        },
+        enter: (o) => {
+            let now = cell.get(st)
+            if now.handle != () => Ok(())
+            else => match tty.enter({ raw: o.raw == true, alt_screen: o.alt_screen == true, mouse: o.mouse == true,
+                    paste: o.paste == true, focus: o.focus_events == true, kitty_keys: o.kitty == true,
+                    hide_cursor: o.alt_screen == true }) {
+                Ok(h) => {
+                    cell.set(st, map_set(now, "handle", h))
+                    if now.inbox != () => { start_terminal_event_relay(h, now.inbox) } else => ()
+                    Ok(())
+                },
+                Err(e) => Err(if typeof(e) == "String" => e else => show(e))
+            }
+        },
+        leave: () => {
+            let now = cell.get(st)
+            let h = now.handle
+            if h == () => () else => { tty.leave(h); cell.set(st, map_set(now, "handle", ())) }
+        },
+        listen: (inbox) => {
+            let now = cell.get(st)
+            cell.set(st, map_set(now, "inbox", inbox))
+            if now.handle != () => { start_terminal_event_relay(now.handle, inbox) } else => ()
+        },
+        query: (s, ms) => {
+            let h = cell.get(st).handle
+            if h == () => Err("unsupported") else => match tty.query(h, s, { timeout_ms: ms }) { Ok(r) => Ok(r), Err(e) => Err("timeout") }
+        },
+        now: () => time.monotonic_ms(),
+        env: read_os_environment_variable
+    }
+}
+
+/// The backend for this process: the terminal when stdin and stdout are
+/// one, else the line backend.
+share fn default_backend() = if tty.is_tty() => tty_backend() else => line_backend(false)
+
+// ── the headless backend ─────────────────────────────────────────────
+
+/// A headless backend for running the real loop in a test: a terminal of
+/// `cols × rows` in memory that delivers the scripted `events` when
+/// listened to, records every write, every `enter`, and every `leave`
+/// (read them with `headless_log`), answers queries from `replies` (a map
+/// of query → reply), and reads `env` (a map) as its environment. Its
+/// clock is the real monotonic one.
+share fn headless_backend(cols, rows, events = [], env = #{}, replies = #{}) = {
+    let log = cell({ writes: [], entered: 0, left: 0, opts: () })
+    {
+        name: "headless",
+        is_tty: true,
+        log: log,
+        size: () => (cols, rows),
+        write: (s) => { cell.update(log, (l) => map_set(l, "writes", l.writes + [s])); () },
+        enter: (o) => { cell.update(log, (l) => #{ ...l, "entered": l.entered + 1, "opts": o }); Ok(()) },
+        leave: () => { cell.update(log, (l) => map_set(l, "left", l.left + 1)); () },
+        listen: (inbox) => { for e in events { chan.send(inbox, { src: "input", event: e }) }; () },
+        query: (s, ms) => { let r = map_get(replies, s); if r == () => Err("timeout") else => Ok(r) },
+        now: () => time.monotonic_ms(),
+        env: (name) => map_get(env, name)
+    }
+}
+
+/// What a headless backend saw: `#{ writes, entered, left, opts }`.
+share fn headless_log(b) = cell.get(b.log)

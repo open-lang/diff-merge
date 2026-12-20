@@ -1,0 +1,13 @@
+diff --git a/index.ol b/index.ol
+index a913ea3..29ba174 100644
+--- a/index.ol
++++ b/index.ol
+@@ -111,7 +111,7 @@ share use lib.view { scope_view, unscope, GUEST_REFUSED, window, row, column, st
+     role_of, key_of, prop, prop_or, walk, find_key }
+ share use lib.kit { KIT, KIT_ALERT, kit_motion_ms, kit_label, kit_value, kit_meta, made_with, kit_chord_text, is_shortcut_chord, kit_keycap, kit_keycaps, kit_button, kit_link, kit_hover_card, kit_icon_button, kit_switch, kit_checkbox, kit_stepper,
+     kit_select, kit_segmented, kit_field, kit_search_field, kit_shortcut_recorder, kit_setting_row, kit_rule, kit_list_row, kit_section_rail, kit_sheet, kit_sheet_head, kit_disclosure, kit_empty, kit_meter,
+-    kit_tip, hint_state, hint_over, hint_focus, hint_rested, hint_now, kit_titlebar, kit_status_bar, kit_status_item, kit_status_text, kit_glyph_count, kit_tabs, kit_tab_width, kit_panel_head, kit_keycap_text, kit_palette,
++    kit_tip, hint_state, hint_over, hint_focus, hint_rested, hint_now, kit_titlebar, kit_status_bar, kit_status_item, kit_status_text, kit_glyph_count, kit_tabs, kit_tab_width, kit_tabs_first_shown, kit_panel_head, kit_keycap_text, kit_palette,
+     kit_pick_row, kit_pick_list, kit_card, kit_group, kit_stat, kit_state_label, kit_tag, kit_search_option, kit_slider, kit_slider_value }
+ share use lib.icons { icon, icon_ops, icon_for_file, ICON_NAMES }
+ share use lib.message { msg, message_of, message_text }

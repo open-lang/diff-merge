@@ -1,0 +1,410 @@
+//! debug — Loom's own instruments: what a running program is told about
+//! itself, never through its API (ROADMAP items 22, 23, 29, 30, 31).
+//!
+//! Always on in the real loop (lib/run.ol, through lib/watch.ol):
+//!
+//! - **The watchdog.** A turn — the program's updates, its view, the
+//!   layout, the patch and the engine's apply — that takes
+//!   `WD_WARN_MS` (250 ms) or more is said on the run's output and log,
+//!   with the message whose update took longest and the phases;
+//!   `WD_PROBLEM_MS` (2 s) or more is said as a problem. The saying is a
+//!   line after the turn; nothing waits for it.
+//! - **A replay of every contained error.** The loop keeps the last turns'
+//!   batches (`WD_RING`, two generations of half each) and the state the
+//!   older generation started from (the model, effects in flight, timers,
+//!   scrolls, the windows' sizes and focus). When an arm or a view raises
+//!   and is contained, the first time each distinct raise is said, they
+//!   are written beside the run's log as a recording (lib/record.ol's
+//!   format, with a `base`) and the log names it: `replay_file` (lib/
+//!   replay.ol) plays it against headless windows and meets the raise.
+//!
+//! On by `LOOM_DEBUG`, read once as the process starts (comma-separated:
+//! `memo`, `why`, `hud`, or `all`); off, each costs a read of a constant
+//! where it hooks in:
+//!
+//! - **`memo`**: every `memo` that finds its inputs the same builds again
+//!   anyway and compares: a build that answers a different node with the
+//!   same inputs reads what its inputs do not hold. Said once a memo key
+//!   (stderr, and the run's log), with where the nodes differ and the
+//!   model's keys that changed since it was built.
+//! - **`why`**: after each frame (stderr), the messages and the model's
+//!   keys each changed, the memos built again and which of their inputs
+//!   changed, and each window's layout (laid out or kept, its nodes, its
+//!   layout memo's new and changed entries).
+//! - **`hud`**: a performance overlay in each window's corner, drawn by
+//!   Loom as a layer (lib/hud.ol): the frames' times by phase (update,
+//!   view, layout, patch, present), the memo's hit rate, the slowest memo
+//!   builds, the nodes and the memory. ⌃⌥⌘H hides and shows it.
+
+// (a checker that loads the module without the `env` capability reads
+// nothing: every instrument off)
+fn dbg_env() = match attempt(() => os.get_env("LOOM_DEBUG")) { Ok(r) => unwrap_or(r, ""), Err(e) => "" }
+
+/// Whether `LOOM_DEBUG` names `flag` (any word: another module's own
+/// instrument, as `tables`), read once; never raises (a checker that loads
+/// the module without the `env` capability reads nothing).
+share fn dbg_has(flag) = contains(DBG_WORDS, flag) || contains(DBG_WORDS, "all")
+
+/// What `LOOM_DEBUG`'s text asks for: `#{ memo, why, hud }`.
+share fn dbg_parse(s) = {
+    let parts = map(str.split(s ?? "", ","), (p) => str.trim(p))
+    let all = contains(parts, "all")
+    #{ "memo": all || contains(parts, "memo"), "why": all || contains(parts, "why"), "hud": all || contains(parts, "hud") }
+}
+
+// The words of LOOM_DEBUG.
+let DBG_WORDS = map(str.split(dbg_env(), ","), (p) => str.trim(p))
+/// The instruments this process runs with (`LOOM_DEBUG`).
+share let DBG = dbg_parse(dbg_env())
+/// Any of them: where Loom hooks them in, this is the one read when off.
+share let DBG_ON = DBG.memo || DBG.why || DBG.hud
+share let DBG_HUD = DBG.hud
+
+// ── the program's own functions, timed ───────────────────────────────
+
+// The update's numbers for the turn under way (always: the watchdog's):
+// the time in updates, the message whose update took longest.
+let DBG_W = cell.new(#{ "upd": 0.0, "slow": (), "slow_ms": 0.0, "view": 0.0, "layout": 0.0 })
+
+/// The turn's numbers set back (the next turn starts).
+share fn dbg_w_reset() = cell.set(DBG_W, #{ "upd": 0.0, "slow": (), "slow_ms": 0.0, "view": 0.0, "layout": 0.0 })
+
+/// The turn's numbers so far: `#{ upd, slow, slow_ms, view, layout }`
+/// (ms; `slow` the tag whose update took longest).
+share fn dbg_turn_numbers() = cell.get(DBG_W)
+
+fn dbg_tag(message) = match attempt(() => message.tag) { Ok(t) => t, Err(e) => () }
+
+fn dbg_model_of(r) = if typeof(r) == "Tuple" && len(r) == 2 => r[0] else => r
+
+/// An update heard `message` in `ms`, from `m0` to what `r` holds.
+share fn dbg_heard(message, ms, m0, r) = {
+    let w = cell.take(DBG_W)
+    let w1 = map_set(w, "upd", w.upd + ms)
+    cell.set(DBG_W, if ms > w.slow_ms => w1 |> map_set("slow", dbg_tag(message)) |> map_set("slow_ms", ms) else => w1)
+    if DBG.why || DBG.memo => { dbg_changed(dbg_tag(message), m0, dbg_model_of(r)) }
+    ()
+}
+
+/// Time spent in `k` (`"view"`, `"layout"`) this turn, `ms` more.
+share fn dbg_add_w(k, ms) = {
+    let w = cell.take(DBG_W)
+    cell.set(DBG_W, map_set(w, k, to_float(map_get(w, k) ?? 0.0) + ms))
+}
+
+// ── what changed: the model's keys, the memos, the layouts ───────────
+
+// The frame's state (LOOM_DEBUG only): the frame number (a view begun),
+// the messages heard since the last report and the keys each changed,
+// the memos built and kept, each window laid out; the keys changed by
+// frame (for a memo found reading outside its inputs); what was said.
+let DBG_ST = cell.new(#{ "frame": 0, "msgs": [], "rebuilt": [], "laid": [], "hits": 0, "misses": 0, "builds": [], "hist": [], "said": #{}, "lines": 0 })
+
+// A map, or another value read by its keys (a JSON object).
+fn dbg_is_map(v) = {
+    let t = typeof(v)
+    t == "Map" || t == "JsonObject" || t == "Object"
+}
+
+/// A key or a tag as text.
+share fn dbg_text(k) = if typeof(k) == "String" => k else => show(k)
+
+// Equal, with functions equal to any function (a handler has no
+// equality in olang): `()` when `a` and `b` are the same, else where they
+// first differ, `(path, a's, b's)`.
+share fn dbg_diff(a, b, path = "") = {
+    let eq = match attempt(() => a == b) { Ok(v) => v == true, Err(e) => false }
+    if eq => return ()
+    let ta = typeof(a)
+    let tb = typeof(b)
+    if ta == "Function" && tb == "Function" => return ()
+    if ta != tb => return (if path == "" => "(itself)" else => path, a, b)
+    if dbg_is_map(a) => {
+        let named = if a.role != () && map_has_key(a, "children") => path + " " + dbg_text(a.role) + (if a.key == () => "" else => " \"" + dbg_text(a.key) + "\"") else => path
+        for k in map_keys(a) {
+            let d = dbg_diff(map_get(a, k), map_get(b, k), named + "." + dbg_text(k))
+            if d != () => return d
+        }
+        for k in map_keys(b) {
+            if !map_has_key(a, k) => return (named + "." + dbg_text(k), (), map_get(b, k))
+        }
+        ()
+    } else if ta == "List" || ta == "Tuple" => {
+        if len(a) != len(b) => return ((if path == "" => "(itself)" else => path) + " (its length)", len(a), len(b))
+        for i in range(0, len(a)) {
+            let d = dbg_diff(a[i], b[i], path + "[" + to_string(i) + "]")
+            if d != () => return d
+        }
+        ()
+    } else => (if path == "" => "(itself)" else => path, a, b)
+}
+
+/// The keys of model `b` that differ from `a`'s (one level into a map
+/// that changed, when few of its keys did): `["focus", "global.git_side"]`.
+share fn dbg_keys_changed(a, b, prefix = "", depth = 1) = {
+    if !dbg_is_map(a) || !dbg_is_map(b) => return (if dbg_diff(a, b) == () => [] else => [if prefix == "" => "(the model)" else => prefix])
+    let mut out = []
+    let ks = map_keys(b) + filter(map_keys(a), (k) => !map_has_key(b, k))
+    for k in ks {
+        let va = map_get(a, k)
+        let vb = map_get(b, k)
+        if dbg_diff(va, vb) != () => {
+            let name = if prefix == "" => dbg_text(k) else => prefix + "." + dbg_text(k)
+            let sub = if depth > 0 && dbg_is_map(va) && dbg_is_map(vb) => dbg_keys_changed(va, vb, name, depth - 1) else => []
+            out = out + (if len(sub) == 0 || len(sub) > 4 => [name] else => sub)
+        }
+    }
+    out
+}
+
+fn dbg_changed(tag, m0, m2) = {
+    let keys = dbg_keys_changed(m0, m2)
+    let st = cell.take(DBG_ST)
+    let f = st.frame
+    let hist0 = if len(keys) == 0 => st.hist else => st.hist + [(f, keys)]
+    let hist = if len(hist0) > 256 => skip(hist0, len(hist0) - 256) else => hist0
+    cell.set(DBG_ST, st |> map_set("msgs", st.msgs + [(tag, keys)]) |> map_set("hist", hist))
+}
+
+// The model's keys changed by messages since frame `f` began.
+fn dbg_changed_since(f) = {
+    let st = cell.get(DBG_ST)
+    let mut seen = #{}
+    let mut out = []
+    for h in st.hist {
+        if h[0] >= f => {
+            for k in h[1] { if !map_has_key(seen, k) => { seen = map_set(seen, k, true); out = out + [k] } }
+        }
+    }
+    out
+}
+
+fn dbg_short(v) = {
+    let s = if typeof(v) == "String" => "\"" + v + "\"" else => unwrap_or(attempt(() => show(v)), "?")
+    let flat = str.replace(s, "\n", " ")
+    if str.length(flat) > 72 => str.substring(flat, 0, 69) + "…" else => flat
+}
+
+/// A frame begins (a view is asked): a frame made before it in this turn
+/// (a list that asked for its rows: the frame made again) reported first.
+share fn dbg_frame_begin() = {
+    if cell.get(DBG_ST).viewed == true => dbg_report()
+    let st = cell.take(DBG_ST)
+    cell.set(DBG_ST, st |> map_set("frame", st.frame + 1) |> map_set("viewed", true))
+}
+
+// Each memo's last build (`key → (inputs, node, frame)`): what a build is
+// compared with (LOOM_DEBUG only; started over past 5,000 keys).
+let DBG_IN = cell.new(#{})
+
+/// A memo's build (lib/view.ol's `memo` on a miss, LOOM_DEBUG only): timed
+/// (the HUD's slowest), its inputs against its last build's (`why`: which
+/// changed), and — `memo`, where every memo builds each frame (lib/watch.ol
+/// begins each view with no entry kept) — when they are the same, its node
+/// against the one built then: a different node with the same inputs is a
+/// build that reads what its inputs do not hold, said once a key.
+share fn dbg_build(key, inputs, build) = {
+    let before = map_get(cell.get(DBG_IN), key)
+    let t0 = time.monotonic()
+    let built = build()
+    let ms = time.monotonic() - t0
+    let node = built ?? #{ "role": "group", "key": (), "props": #{}, "children": [] }
+    let same = before != () && dbg_diff(before[0], inputs) == ()
+    // only a build of the frame before is one `memo` would have answered
+    // again (an entry no frame used is gone the frame after)
+    let f0 = cell.get(DBG_ST).frame
+    if DBG.memo && same && before[2] == f0 - 1 => { dbg_memo_check(key, before[1], node, before[2]) }
+    let why = if !DBG.why || before == () || same => () else => dbg_inputs_changed(before[0], inputs)
+    let st = cell.take(DBG_ST)
+    let f = st.frame
+    cell.set(DBG_ST, st |> map_set("misses", st.misses + (if same => 0 else => 1)) |> map_set("kept", (st.kept ?? 0) + (if same => 1 else => 0))
+        |> map_set("builds", st.builds + [(key, ms)])
+        |> map_set("rebuilt", if DBG.why && !same => st.rebuilt + [(key, why, before == ())] else => st.rebuilt))
+    let tin = cell.take(DBG_IN)
+    cell.set(DBG_IN, map_set(if map_len(tin) > 5000 => #{} else => tin, key, (inputs, node, f)))
+    built
+}
+
+/// The frame's view made (lib/watch.ol's view, LOOM_DEBUG only): `n` memo
+/// entries in its table; those not built were kept (hits).
+share fn dbg_memo_entries(n) = {
+    let st = cell.take(DBG_ST)
+    // under `memo` every one was built: the kept are those built with the same inputs
+    cell.set(DBG_ST, map_set(st, "hits", if DBG.memo => st.kept ?? 0 else => max(0, n - st.misses)))
+}
+
+// Which of a memo's inputs changed: `"inputs 2, 5 of 9 (…)"`.
+fn dbg_inputs_changed(a, b) = {
+    let seq = (v) => typeof(v) == "Tuple" || typeof(v) == "List"
+    if !seq(a) || !seq(b) || len(a) != len(b) => return "its inputs " + dbg_short(a) + " → " + dbg_short(b)
+    let mut idx = []
+    for i in range(0, len(a)) { if dbg_diff(a[i], b[i]) != () => { idx = idx + [i] } }
+    if len(idx) == 0 => "inputs equal but not comparable (a function among them: it never hits)"
+    else => {
+        let i0 = idx[0]
+        // where the first changed input changed: its path, its two values
+        let d = dbg_diff(a[i0], b[i0], "")
+        let at = if d == () || d[0] == "(itself)" => "" else => d[0]
+        let (va, vb) = if d == () => (a[i0], b[i0]) else => (d[1], d[2])
+        "input" + (if len(idx) > 1 => "s " else => " ") + join(map(idx, (i) => to_string(i + 1)), ", ") + " of " + to_string(len(a))
+            + " (" + to_string(i0 + 1) + at + ": " + dbg_short(va) + " → " + dbg_short(vb) + ")"
+    }
+}
+
+// The memo's own log of what it said (a run's log, set by the loop).
+let DBG_LOG = cell.new(())
+
+/// Where the instruments' problems go besides stderr (a run's log).
+share fn dbg_log_to(path) = cell.set(DBG_LOG, path)
+
+fn dbg_say(line) = {
+    eprintln(line)
+    let log = cell.get(DBG_LOG)
+    if log != () => { let _w = attempt(() => fs.append_file(log, show(dates.stamp()) + " " + line + "\n")) }
+    ()
+}
+
+// A memo whose inputs held, built again: `fresh` must be the node it
+// answered when it was built in frame `built_in` (`cached`).
+fn dbg_memo_check(key, cached, fresh, built_in) = {
+    let d = dbg_diff(cached, fresh)
+    if d != () => {
+        let st = cell.get(DBG_ST)
+        let k = "memo:" + dbg_text(key)
+        if !map_has_key(st.said, k) && map_len(st.said) < 200 => {
+            let since = dbg_changed_since(built_in)
+            let line = "loom: memo \"" + dbg_text(key) + "\" reads what its inputs do not hold: built again with the same inputs it answers a different node, at"
+                + d[0] + ": " + dbg_short(d[1]) + " → " + dbg_short(d[2])
+                + (if len(since) == 0 => "" else => "; the model's keys changed since it was built: " + join(take(since, 12), ", "))
+            let s2 = cell.take(DBG_ST)
+            cell.set(DBG_ST, map_set(s2, "said", map_set(s2.said, k, true)))
+            dbg_say(line)
+        }
+    }
+    ()
+}
+
+/// The memo problems said so far, each a line (for tests).
+share fn dbg_memo_said() = filter(map_keys(cell.get(DBG_ST).said), (k) => str.starts_with(k, "memo:"))
+
+/// A window laid out (lib/engine.ol, LOOM_DEBUG only): its layout's time
+/// from `t0`, its nodes, and — `why` — against last frame's placements
+/// (`old`, engine key → placement): the nodes new, moved or resized, gone.
+share fn dbg_laid(wkey, t0, old, frame) = {
+    let ms = time.monotonic() - t0
+    dbg_add_w("layout", ms)
+    let nodes = frame.nodes ?? []
+    let n = len(nodes)
+    let (fresh, moved, gone) = if !DBG.why => (0, 0, 0) else => {
+        let o = old ?? #{}
+        let mut nw = 0
+        let mut mv = 0
+        let mut kept = 0
+        for p in nodes {
+            let q = map_get(o, p.gkey)
+            if q == () => { nw = nw + 1 } else => {
+                kept = kept + 1
+                if q.abs != p.abs => { mv = mv + 1 }
+            }
+        }
+        (nw, mv, max(0, map_len(o) - kept))
+    }
+    let st = cell.take(DBG_ST)
+    cell.set(DBG_ST, map_set(st, "laid", st.laid + [#{ "window": wkey, "ms": ms, "nodes": n, "new": fresh, "moved": moved, "gone": gone }]))
+    ()
+}
+
+/// The frame's numbers so far: `#{ frame, hits, misses, builds, laid }`.
+share fn dbg_frame_numbers() = {
+    let st = cell.get(DBG_ST)
+    #{ "frame": st.frame, "hits": st.hits, "misses": st.misses, "builds": st.builds, "laid": st.laid }
+}
+
+// The frame's report (`why`), then its numbers set back for the next.
+// The HUD keeps the last frame's memo numbers.
+let DBG_LAST = cell.new(#{ "hits": 0, "misses": 0, "builds": [], "nodes": 0 })
+
+/// The last frame reported: `#{ hits, misses, builds, nodes }` (the HUD's).
+share fn dbg_last_frame() = cell.get(DBG_LAST)
+
+/// Report the frame under way (`why`: stderr) and start counting the next.
+share fn dbg_report() = {
+    let st = cell.take(DBG_ST)
+    let busy = len(st.msgs) + len(st.rebuilt) + len(st.laid) > 0
+    if busy => { cell.set(DBG_LAST, #{ "hits": st.hits, "misses": st.misses, "builds": st.builds, "nodes": fold(st.laid, 0, (acc, l) => acc + l.nodes) }) }
+    if DBG.why && busy => {
+        let mut lines = ["loom why: frame " + to_string(st.frame) + (if st.viewed == true => "" else => " (no view: the model is the one the last view was made of)")]
+        for (tag, keys) in st.msgs {
+            lines = lines + ["  \"" + dbg_text(tag) + "\" changed " + (if len(keys) == 0 => "nothing" else => join(take(keys, 16), ", ") + (if len(keys) > 16 => ", …" else => ""))]
+        }
+        if len(st.msgs) == 0 => { lines = lines + ["  no message (the pointer, a scroll, a resize, the frame made again)"] }
+        let hits = st.hits
+        let built = len(st.rebuilt)
+        if hits + built > 0 => { lines = lines + ["  memos: " + to_string(hits) + " kept, " + to_string(built) + " built"] }
+        for (key, why, first_) in st.rebuilt {
+            lines = lines + ["    \"" + dbg_text(key) + "\" " + (if first_ => "built for the first time" else => why ?? "built")]
+        }
+        for l in st.laid {
+            lines = lines + ["  window \"" + dbg_text(l.window) + "\" laid out in " + dbg_ms(l.ms) + ": " + to_string(l.nodes) + " nodes, " + to_string(l.new) + " new, " + to_string(l.moved) + " moved or resized, " + to_string(l.gone) + " gone"]
+        }
+        eprintln(join(lines, "\n"))
+    }
+    cell.set(DBG_ST, st |> map_set("msgs", []) |> map_set("rebuilt", []) |> map_set("laid", []) |> map_set("hits", 0) |> map_set("misses", 0) |> map_set("kept", 0) |> map_set("builds", []) |> map_set("viewed", false))
+}
+
+/// `ms` as a reading: `"3.2 ms"`, `"312 ms"`.
+share fn dbg_ms(ms) = {
+    let x = to_float(ms)
+    if x >= 100.0 => to_string(math.round(x)) + " ms" else => to_string(math.round(x * 10.0) / 10.0) + " ms"
+}
+
+// ── the HUD's frames ─────────────────────────────────────────────────
+
+// The last frames' phases, oldest first: `[update, view, layout, patch,
+// present]` in ms each, at most DBG_FRAMES.
+let DBG_FRAMES = 120
+let DBG_HUD_ST = cell.new(#{ "frames": [], "shown": DBG.hud })
+
+/// The HUD's frames (`[update, view, layout, patch, present]` each) and
+/// whether it shows.
+share fn dbg_hud_state() = cell.get(DBG_HUD_ST)
+
+/// Show or hide the HUD (⌃⌥⌘H).
+share fn dbg_hud_toggle() = {
+    let h = cell.take(DBG_HUD_ST)
+    cell.set(DBG_HUD_ST, map_set(h, "shown", h.shown != true))
+    h.shown != true
+}
+
+fn dbg_hud_push(row) = {
+    let h = cell.take(DBG_HUD_ST)
+    let fs_ = h.frames
+    cell.set(DBG_HUD_ST, map_set(h, "frames", if len(fs_) >= DBG_FRAMES => skip(fs_, len(fs_) - DBG_FRAMES + 1) + [row] else => fs_ + [row]))
+}
+
+/// A turn's phases from the driver or the loop: `turn_ms` (the turn and
+/// its drain) and `present_ms` (the engine's apply), with what the update,
+/// view and layout took of it. The phases row it made.
+share fn dbg_turn_timed(turn_ms, present_ms) = {
+    let w = cell.get(DBG_W)
+    let upd = w.upd
+    let view = w.view
+    let lay = w.layout
+    let patch = max(0.0, turn_ms - upd - view - lay)
+    let row = [upd, view, lay, patch, present_ms]
+    if DBG_ON => {
+        dbg_report()
+        dbg_hud_push(row)
+    }
+    dbg_w_reset()
+    row
+}
+
+/// A driven turn done (lib/test.ol, LOOM_DEBUG only): reported, and a
+/// frame for the HUD of what the update, view and layout took (the
+/// driver's patch and apply are not timed).
+share fn dbg_driven() = {
+    let w = cell.get(DBG_W)
+    let _row = dbg_turn_timed(w.upd + w.view + w.layout, 0.0)
+    ()
+}

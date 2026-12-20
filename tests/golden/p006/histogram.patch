@@ -1,0 +1,24 @@
+diff --git a/lib/backend.ol b/lib/backend.ol
+index 3c35bc1..fd0d09d 100644
+--- a/lib/backend.ol
++++ b/lib/backend.ol
+@@ -59,6 +59,10 @@ fn bk_env(env, name) = {
+ 
+ fn bk_lower(s) = str.to_lower(s)
+ 
++// Terminals whose `TERM` names them and not their depth. Over ssh the
++// name is all that arrives (`COLORTERM` and `TERM_PROGRAM` stay behind).
++let BK_TRUE_TERMS = ["kitty", "wezterm", "ghostty", "alacritty", "foot", "contour"]
++
+ /// The colour depth the environment allows: `"truecolor"`, `"256"`,
+ /// `"16"`, or `"none"`. `NO_COLOR` wins; `CLICOLOR_FORCE` guarantees at
+ /// least 16 even off a terminal; `COLORTERM` and `TERM` say the rest.
+@@ -72,7 +76,7 @@ share fn color_depth(env, is_tty) = {
+     if term == "dumb" && !forced => return "none"
+     let ct = bk_lower(bk_env(env, "COLORTERM"))
+     if ct == "truecolor" || ct == "24bit" => "truecolor"
+-    else if str.contains(term, "direct") || str.contains(term, "kitty") || str.contains(term, "wezterm") => "truecolor"
++    else if str.contains(term, "direct") || any(BK_TRUE_TERMS, (name) => str.contains(term, name)) => "truecolor"
+     else if str.contains(term, "256") => "256"
+     else if bk_env(env, "WT_SESSION") != "" => "truecolor"
+     else if bk_env(env, "TERM_PROGRAM") == "iTerm.app" || bk_env(env, "TERM_PROGRAM") == "WezTerm" || bk_env(env, "TERM_PROGRAM") == "vscode" => "truecolor"
