@@ -28,7 +28,7 @@ println(diff_values({ name: "a", size: 1 }, { name: "a", size: 2 }))
 otc add open-lang/diff-merge
 ```
 
-The package is `diff_merge`, with an underscore, and needs olang 1.2.0 or
+The package is `diff_merge`, with an underscore, and needs olang 1.2.2 or
 newer.
 
 ## What it has
